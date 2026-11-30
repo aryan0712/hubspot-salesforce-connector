@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Role } from '../db/operationsRepository.js';
-import { hashPassword, verifyPassword } from './passwords.js';
+import { hashPassword, passwordProblem, verifyPassword } from './passwords.js';
 
 /**
  * R11 identity and sessions.
@@ -69,6 +69,8 @@ export interface IdentityStore {
   revokeSession(tokenHash: string): Promise<void>;
   /** Revokes a user's sessions (in one workspace, or everywhere). */
   revokeUserSessions(userId: string, tenantId?: string): Promise<number>;
+  /** Revokes all sessions for a user except the current active session. */
+  revokeOtherSessions?(userId: string, currentSessionHash: string): Promise<number>;
   recordLoginAttempt(email: string, ip: string, succeeded: boolean): Promise<void>;
   recentFailures(email: string, ip: string, since: string): Promise<LoginFailureCounts>;
 }
@@ -316,6 +318,74 @@ export class SessionService {
     await this.store.revokeUserSessions(userId, tenantId);
     return removed;
   }
+
+  /** Registers a new user with a workspace and issues their first session. */
+  async register(input: {
+    email: string;
+    password: string;
+    tenantId: string;
+    role?: Role;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<IssuedSession> {
+    const email = normalizeEmail(input.email);
+    // Any existing user -- including an invited member who has not set a password yet --
+    // must not be claimable through self-service registration: that would let whoever
+    // signs up first set the password and inherit the invited user's memberships.
+    const existing = await this.store.userByEmail(email);
+    if (existing) {
+      throw new Error('user_already_exists');
+    }
+    const problem = passwordProblem(input.password);
+    if (problem) {
+      throw new Error(problem);
+    }
+    const member = await this.addMember({
+      tenantId: input.tenantId,
+      email,
+      role: input.role ?? 'owner',
+      password: input.password,
+    });
+    return this.issue(member.userId, input.tenantId, input.ip, input.userAgent);
+  }
+
+  /** Changes a user's password after verifying their current password. */
+  async changePassword(input: {
+    userId: string;
+    currentPassword: string;
+    newPassword: string;
+    /** The caller's own session; every other session of this user is revoked. */
+    currentSessionHash?: string;
+  }): Promise<void> {
+    const user = await this.store.userById(input.userId);
+    if (!user || !user.passwordHash || user.disabledAt) {
+      throw new InvalidCredentialsError();
+    }
+    const ok = await verifyPassword(input.currentPassword, user.passwordHash);
+    if (!ok) {
+      throw new InvalidCredentialsError();
+    }
+    const problem = passwordProblem(input.newPassword);
+    if (problem) {
+      throw new Error(problem);
+    }
+    const newHash = await hashPassword(input.newPassword);
+    await this.store.setPassword(input.userId, newHash);
+    // A password change must end any session an attacker may already hold.
+    if (input.currentSessionHash && this.store.revokeOtherSessions) {
+      await this.store.revokeOtherSessions(input.userId, input.currentSessionHash);
+    } else if (!input.currentSessionHash) {
+      await this.store.revokeUserSessions(input.userId);
+    }
+  }
+
+  /** Revokes all other sessions for this user while keeping the current session active. */
+  async revokeOtherSessions(userId: string, currentSessionHash: string): Promise<number> {
+    if (this.store.revokeOtherSessions) {
+      return this.store.revokeOtherSessions(userId, currentSessionHash);
+    }
+    return 0;
+  }
 }
 
 export class InMemoryIdentityStore implements IdentityStore {
@@ -396,6 +466,16 @@ export class InMemoryIdentityStore implements IdentityStore {
     let count = 0;
     for (const row of this.sessions.values()) {
       if (row.userId !== userId || row.revokedAt || (tenantId && row.tenantId !== tenantId)) continue;
+      row.revokedAt = new Date().toISOString();
+      count += 1;
+    }
+    return count;
+  }
+
+  async revokeOtherSessions(userId: string, currentSessionHash: string): Promise<number> {
+    let count = 0;
+    for (const row of this.sessions.values()) {
+      if (row.userId !== userId || row.tokenHash === currentSessionHash || row.revokedAt) continue;
       row.revokedAt = new Date().toISOString();
       count += 1;
     }

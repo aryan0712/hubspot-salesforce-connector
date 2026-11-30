@@ -279,6 +279,7 @@ describe('durable sync semantics', () => {
     const sfId = ctx.sf.seed('contact', { email: 'delete@example.com' });
     await ctx.migration.run({ from: 'salesforce', types: ['contact'], dryRun: false });
     const hsId = (await ctx.hs.list('contact')).records[0]!.meta.sourceId;
+    await ctx.sf.remove('contact', sfId);
     const store = new InMemorySyncEventStore();
     const sync = new SyncEngine(ctx.connectors, ctx.reconciler, store, {
       deletePolicy: 'manual-review',
@@ -299,6 +300,21 @@ describe('durable sync semantics', () => {
     await sync.approveDelete(jobId!);
     expect(await ctx.hs.read('contact', hsId)).toBeNull();
     expect((await sync.stats()).completed).toBe(1);
+  });
+
+  it('does not cascade an approved delete once the source record exists again', async () => {
+    const ctx = await setup();
+    const sfId = ctx.sf.seed('contact', { email: 'restored@example.com' });
+    await ctx.migration.run({ from: 'salesforce', types: ['contact'], dryRun: false });
+    const hsId = (await ctx.hs.list('contact')).records[0]!.meta.sourceId;
+    // The delete event is stale: the Salesforce record was restored (or merged) since.
+    await expect(
+      ctx.reconciler.propagateDelete(
+        { eventId: 'delete-2', system: 'salesforce', type: 'contact', sourceId: sfId, changeType: 'deleted', occurredAt: new Date().toISOString() },
+        { policy: 'manual-review', approvedBy: 'admin-1' },
+      ),
+    ).rejects.toThrow(/exists again/);
+    expect(await ctx.hs.read('contact', hsId)).not.toBeNull();
   });
 
   it('permanently dismisses a job without retrying it', async () => {

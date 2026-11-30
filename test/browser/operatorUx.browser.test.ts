@@ -217,7 +217,7 @@ describe('R13 operator UX in a real browser', () => {
   it('explains a role restriction inline with a correlation reference', async () => {
     const { context, page } = await signIn('viewer@example.com');
     await page.goto(`${base}/ops#activity`);
-    const replay = page.locator('[data-action="replay"]').first();
+    const replay = page.locator('#activity-jobs [data-action="replay"]').first();
     await replay.waitFor();
     await replay.click();
     const error = page.locator('.ui-error');
@@ -393,7 +393,7 @@ describe('R13 operator UX in a real browser', () => {
     }
   });
 
-  for (const path of ['/auth/login', '/', '/ops']) {
+  for (const path of ['/auth/login', '/auth/signup', '/auth/forgot-password', '/profile', '/', '/ops']) {
     it(`fits a phone-width screen without sideways scrolling: ${path}`, async () => {
       const { context, page } = await signIn('admin@example.com', { width: 390, height: 844 });
       await page.goto(`${base}${path}`);

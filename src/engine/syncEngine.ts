@@ -16,6 +16,10 @@ import { friendlyErrorMessage } from '../core/vendorError.js';
 import type { PageCursor } from '../core/pagination.js';
 import { withLogContext } from '../observability/context.js';
 import { isPermanentVendorError, retryAfterMsOf } from '../core/httpPolicy.js';
+import { UncertainWriteError } from './writeIntents.js';
+
+/** Minimum retry spacing for a write whose outcome is unknown (see the catch below). */
+const UNCERTAIN_WRITE_RETRY_MS = 30_000;
 
 /**
  * What to do with an event right now:
@@ -114,7 +118,7 @@ export class SyncEngine {
   /** Re-queues jobs whose lease expired (worker crashed or stalled). */
   async recover(): Promise<number> {
     const staleBefore = new Date(Date.now() - (this.opts.leaseMs ?? 5 * 60_000)).toISOString();
-    const recovered = await this.store.recoverStale(staleBefore);
+    const recovered = await this.store.recoverStale(staleBefore, this.opts.maxAttempts ?? 8);
     if (recovered) logger.warn({ recovered, workerId: this.workerId }, 'recovered stale sync jobs');
     return recovered;
   }
@@ -324,9 +328,13 @@ export class SyncEngine {
         return;
       }
       // Never retry sooner than the vendor (Retry-After) or an open circuit allows.
+      // An uncertain write is settled by write-intent recovery, which waits for the vendor's
+      // search index (up to ~2 minutes) before deciding; plain exponential backoff would use
+      // up every attempt (~1 minute in total) and dead-letter the change first.
       const delay = Math.max(
         Math.min(60_000, 500 * 2 ** Math.max(0, job.attempts - 1)),
         Math.min(15 * 60_000, retryAfterMsOf(err) ?? 0),
+        err instanceof UncertainWriteError ? UNCERTAIN_WRITE_RETRY_MS : 0,
       );
       fenced(await this.store.retry(job.id, message, new Date(Date.now() + delay).toISOString(), token));
       logger.warn({ err, jobId: job.id, attempt: job.attempts }, 'sync event scheduled for retry');

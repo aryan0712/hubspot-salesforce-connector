@@ -1,6 +1,6 @@
 # crm-sync — Project Handoff & Status
 
-**Last updated:** 2026-09-24 (remediation plan R01–R12 and R14 complete, R13 core
+**Last updated:** 2026-11-30 (go-live audit fixes below; remediation plan R01–R12 and R14 complete, R13 core
 delivered; prior live CRM verification remains 2026-07-29)
 **Status:** PostgreSQL product upgrade is installed and running locally. Schema migrations
 and the legacy-state import completed successfully, and the live app was verified healthy
@@ -9,6 +9,57 @@ on 2026-07-29. Extensive engine/security/operability work has since landed on th
 none of it has been verified against those live accounts.
 
 This is the single source of truth after a restart.
+
+## Go-live audit fixes — 2026-11-30
+
+A read-only audit (security, sync engine, connectors, operations) was followed by these
+fixes on `crm-sync-new`. All are verified against mock connectors / embedded PostgreSQL
+only — **not** against the live Salesforce org or HubSpot portal.
+
+- **Account takeover closed:** `/auth/signup` (and `SessionService.register`) refuse every
+  existing email, including invited members who have no password yet. Sign-up only exists
+  in multi-tenant mode, defaults to off in production (`SIGNUP_ENABLED`), and always creates
+  a new workspace (never joins the root one). Password changes revoke the user's other
+  sessions; the login page shows only known message codes.
+- **Deployment guards:** production refuses a localhost `PUBLIC_BASE_URL` (trailing slashes
+  are stripped); `TRUST_PROXY` sets Express `trust proxy`; HSTS on https; Salesforce
+  webhooks default to the `v2` signature in production.
+- **Sync ping-pong fixed:** the reconciler compares values across vendor representations
+  (`5000` = `"5000"`, `true` = `"true"`, a date = that date at midnight UTC), records the
+  destination's actual hash when nothing was written, and ignores "conflicts" where both
+  sides already agree. Regression test: `reconciler.test.ts` "cross-vendor value
+  representations".
+- **Poller no longer drops edits:** a linked record is skipped only when its content is
+  unchanged or its timestamp is >2 minutes older than the last sync; poll event ids carry
+  a content fingerprint (same-second edits stay distinct).
+- **Retries/deletes:** stale jobs past `SYNC_MAX_ATTEMPTS` are dead-lettered instead of
+  re-queued forever; uncertain writes retry at >=30s so intent recovery can settle;
+  `NativeIdCollisionError` goes to manual review; delete propagation treats a 404 as done
+  and refuses to cascade when the source record exists again (restored/merged).
+- **Connectors:** token refresh is single-flight *per connection* (no cross-tenant token
+  sharing) with 30s timeouts; write coercion uses each CRM's field metadata (cached 10 min)
+  instead of field-name guesses, which remain only as a fallback; HubSpot write errors keep
+  `retryAfterMs` and drop auth headers; `analytics.behavioral_events.send` is now an
+  *optional* scope; failed timeline events no longer report `Success`.
+- **Dependencies/CI:** `npm audit fix` plus zod 4 (0 production vulnerabilities);
+  `pino-pretty` is a dev dependency; CI and `engines` use Node 22; `.sfdx/` and
+  `_investigate_history.cjs` are no longer tracked; `.env.example` lists every setting.
+
+**Still open before a public launch** (not changed here):
+
+1. HubSpot app `redirectUrls` still lists only localhost
+   (`hubspot-app/src/app/app-hsmeta.json`), and the Salesforce External Client App callback
+   must be updated too, once the public host is chosen. Redeploying the HubSpot project is
+   a manual release step.
+2. Multi-process limits: sync settings/mappings are cached per process (a separate worker
+   needs a restart to see UI changes); the poller schedule and vendor rate limiters are in
+   memory (run one worker replica); every process runs migrations at boot.
+3. API volume: no Bulk/Composite/batch endpoints yet; HubSpot `listDeletedSince` pages all
+   archived records every poll.
+4. Owner mapping (Salesforce User Id ⇄ HubSpot owner id) is not implemented; the default
+   `ownerId` rule passes ids straight through.
+5. Password reset emails are not implemented (the page now says so honestly).
+6. Encryption key escrow/backups outside this host.
 
 ## Review remediation plan — updated 2026-09-24
 
@@ -22,7 +73,7 @@ It covers migration preview/source-write correctness, demo configuration isolati
 concurrent linking and execution, canary verification, retries, durable workers,
 authentication/tenancy, webhook authenticity, and operational/product verification.
 
-Typecheck, lint, the full test suite (35 files / 314 tests, plus 10 real-browser tests),
+Typecheck, lint, the full test suite (39 files / 387 tests, plus 10 real-browser tests),
 and the mock demo all pass — see §5 for the exact commands. Every fix a package claims has
 a regression test named in the plan's evidence line for that package. No live CRM writes
 or connection changes have been performed under this plan; everything above was verified

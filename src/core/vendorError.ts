@@ -2,13 +2,17 @@ import axios from 'axios';
 
 /**
  * Salesforce error responses are `[{ message, errorCode }, ...]`; HubSpot's are
- * `{ message, category }`. Pull the human-readable message out of either shape so a live
- * CRM API failure surfaces its actual cause instead of a generic/opaque error.
+ * `{ message, category }`. OAuth endpoints return `{ error, error_description }`.
+ * Pull the human-readable message out of any of these shapes so a live CRM API failure
+ * surfaces its actual cause instead of a generic/opaque error.
  */
 export function extractVendorErrorMessage(data: unknown): string | undefined {
   const first = Array.isArray(data) ? data[0] : data;
-  if (first && typeof first === 'object' && typeof (first as Record<string, unknown>).message === 'string') {
-    return (first as Record<string, unknown>).message as string;
+  if (first && typeof first === 'object') {
+    const obj = first as Record<string, unknown>;
+    if (typeof obj.message === 'string') return obj.message;
+    if (typeof obj.error_description === 'string') return obj.error_description;
+    if (typeof obj.error === 'string') return obj.error;
   }
   return undefined;
 }
@@ -90,11 +94,29 @@ export function friendlyErrorMessage(err: unknown, targetSystemLabel = 'the targ
   if (err instanceof MissingRequiredFieldError) {
     return `Skipped: missing required value for ${err.fieldLabels.join(', ')} in ${targetSystemLabel}. Fill in ${err.fieldLabels.length > 1 ? 'these fields' : 'this field'} at the source and replay, or exclude the field from this object's mapping.`;
   }
+  if (err instanceof Error && /\bField\s+"[^"]+"/i.test(err.message)) {
+    return err.message;
+  }
   if (!axios.isAxiosError(err)) {
     return err instanceof Error ? err.message : String(err);
   }
   const status = err.response?.status;
   const rawData = err.response?.data;
+  const reqUrl = (err.config?.url ?? (err.response?.config as { url?: string } | undefined)?.url) ?? '';
+
+  if (targetSystemLabel === 'the target system') {
+    if (/salesforce\.com|force\.com/i.test(reqUrl)) {
+      targetSystemLabel = 'Salesforce';
+    } else if (/hubapi\.com|hubspot\.com/i.test(reqUrl)) {
+      targetSystemLabel = 'HubSpot';
+    }
+  }
+
+  // Token refresh or OAuth exchange endpoints failing means auth must be refreshed/reconnected.
+  if (/\/oauth2\/token|\/oauth\/v1\/token/i.test(reqUrl)) {
+    const desc = extractVendorErrorMessage(rawData);
+    return `Authentication to ${targetSystemLabel} failed (${desc ?? `HTTP ${status}`}) -- reconnect the account from the Connections tab.`;
+  }
 
   const duplicate = extractDuplicateValueConflict(err);
   if (duplicate) {
@@ -108,7 +130,8 @@ export function friendlyErrorMessage(err: unknown, targetSystemLabel = 'the targ
       const formatted = sfItems.slice(0, 3).map((item) => {
         const msg = typeof item.message === 'string' ? item.message : '';
         const fields = extractSalesforceFields(item);
-        return humanizeVendorMessage(msg, fields.length ? fields.join(', ') : undefined, status, targetSystemLabel);
+        const sentVal = extractSentFieldValue(err, fields[0]);
+        return humanizeVendorMessage(msg, fields.length ? fields.join(', ') : undefined, status, targetSystemLabel, sentVal);
       });
       return appendRequestContext(formatted.join(' · '), err);
     }
@@ -123,7 +146,8 @@ export function friendlyErrorMessage(err: unknown, targetSystemLabel = 'the targ
         item.context?.missingRequiredProperty?.[0] ??
         item.context?.invalidPropertyName?.[0] ??
         item.name;
-      return humanizeVendorMessage(item.message ?? '', field, status, targetSystemLabel);
+      const sentVal = extractSentFieldValue(err, field);
+      return humanizeVendorMessage(item.message ?? '', field, status, targetSystemLabel, sentVal);
     });
     const moreCount = fieldErrors.length - formatted.length;
     const more = moreCount > 0 ? ` (+${moreCount} more field${moreCount === 1 ? '' : 's'} with issues)` : '';
@@ -132,13 +156,39 @@ export function friendlyErrorMessage(err: unknown, targetSystemLabel = 'the targ
 
   const vendorMessage = extractVendorErrorMessage(rawData);
   if (vendorMessage) {
-    const embedded = parseEmbeddedHubSpotPropertyErrors(vendorMessage, status, targetSystemLabel);
+    const embedded = parseEmbeddedHubSpotPropertyErrors(vendorMessage, status, targetSystemLabel, err);
     if (embedded) return appendRequestContext(embedded, err);
     const inferredField = inferFieldFromMessage(vendorMessage);
-    return appendRequestContext(humanizeVendorMessage(vendorMessage, inferredField, status, targetSystemLabel), err);
+    const sentVal = extractSentFieldValue(err, inferredField);
+    return appendRequestContext(humanizeVendorMessage(vendorMessage, inferredField, status, targetSystemLabel, sentVal), err);
   }
 
   return appendRequestContext(httpStatusFallback(status, targetSystemLabel), err);
+}
+
+function extractSentFieldValue(err: unknown, fieldName: string | undefined): string | undefined {
+  if (!fieldName || !axios.isAxiosError(err) || !err.config?.data) return undefined;
+  let parsed: unknown = err.config.data;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  let val: unknown = undefined;
+  if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+    val = (obj.properties as Record<string, unknown>)[fieldName];
+  }
+  if (val === undefined && fieldName in obj) {
+    val = obj[fieldName];
+  }
+  if (val === undefined) return undefined;
+  if (val === null) return 'null';
+  const str = typeof val === 'object' ? JSON.stringify(val) : String(val);
+  return str.length > 50 ? JSON.stringify(str.slice(0, 47) + '…') : JSON.stringify(val);
 }
 
 function extractSalesforceFields(item: SalesforceErrorItem): string[] {
@@ -178,15 +228,17 @@ function parseEmbeddedHubSpotPropertyErrors(
   message: string,
   status: number | undefined,
   targetSystemLabel: string,
+  err?: unknown,
 ): string | undefined {
   const match = message.match(/Property values were not valid:\s*(\[[\s\S]*\])/i);
   if (!match?.[1]) return undefined;
   try {
     const parsed = JSON.parse(match[1]) as { name?: string; message?: string; error?: string }[];
     if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
-    const parts = parsed.slice(0, 3).map((entry) =>
-      humanizeVendorMessage(entry.message ?? entry.error ?? 'invalid value', entry.name, status, targetSystemLabel),
-    );
+    const parts = parsed.slice(0, 3).map((entry) => {
+      const sentVal = extractSentFieldValue(err, entry.name);
+      return humanizeVendorMessage(entry.message ?? entry.error ?? 'invalid value', entry.name, status, targetSystemLabel, sentVal);
+    });
     const more = parsed.length > 3 ? ` (+${parsed.length - 3} more field${parsed.length - 3 === 1 ? '' : 's'} with issues)` : '';
     return parts.join(' · ') + more;
   } catch {
@@ -255,6 +307,7 @@ function humanizeVendorMessage(
   field: string | undefined,
   status: number | undefined,
   targetSystemLabel: string,
+  sentValue?: string,
 ): string {
   const trimmed = message.trim();
 
@@ -262,10 +315,11 @@ function humanizeVendorMessage(
     return `The record could not be found in ${targetSystemLabel} -- it may have been deleted there, or the link between the two systems is stale.`;
   }
 
+  const valPart = sentValue ? ` (value: ${sentValue})` : '';
   const prefix = field
     ? field.includes(',')
-      ? `Fields "${field}" in ${targetSystemLabel}`
-      : `Field "${field}" in ${targetSystemLabel}`
+      ? `Fields "${field}"${valPart} in ${targetSystemLabel}`
+      : `Field "${field}"${valPart} in ${targetSystemLabel}`
     : undefined;
 
   // "X was not one of the allowed options: [...]" / "X was not a valid long/integer/number"
@@ -297,4 +351,3 @@ function httpStatusFallback(status: number | undefined, targetSystemLabel: strin
       return status ? `Request to ${targetSystemLabel} failed (HTTP ${status}).` : `Request to ${targetSystemLabel} failed.`;
   }
 }
-

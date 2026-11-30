@@ -2,7 +2,15 @@ import axios from 'axios';
 import type { SystemId } from '../core/types.js';
 import { PublicError } from '../core/publicError.js';
 
-const RECONNECT_ERRORS = new Set(['invalid_grant', 'invalid_client']);
+const RECONNECT_ERRORS = new Set([
+  'invalid_grant',
+  'invalid_client',
+  'invalid_client_id',
+  'invalid_request',
+  'unauthorized_client',
+  'unsupported_grant_type',
+  'invalid_scope',
+]);
 
 export function reconnectRequired(
   system: SystemId,

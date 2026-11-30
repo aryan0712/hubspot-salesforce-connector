@@ -10,7 +10,10 @@ import {
   type SyncConfigStore,
 } from '../core/syncConfig.js';
 import type { ConfigContext } from '../core/configContext.js';
-import { hashMatches, type IdMapStore } from '../core/idMap.js';
+import { contentHash, hashMatches, type IdMapStore } from '../core/idMap.js';
+
+/** How far a vendor timestamp may trail our recorded last-sync time and still be checked. */
+const POLL_CLOCK_SKEW_ALLOWANCE_MS = 2 * 60_000;
 import type { ActivityLog } from '../observability/activity.js';
 import type { SyncEngine } from './syncEngine.js';
 import { logger } from '../logger.js';
@@ -237,20 +240,28 @@ export class SyncPoller {
           const other: SystemId = system === 'salesforce' ? 'hubspot' : 'salesforce';
           const link = await this.idMap.bySource(system, record.meta.sourceId, type);
           if (link?.ids[other]) {
+            // Skip only what provably hasn't changed. Content equal to what we last recorded
+            // is skipped. A timestamp alone is trusted only when clearly older than the last
+            // sync: Salesforce stamps whole seconds (a second edit in the same second as the
+            // synced one has an equal timestamp), and the destination side's lastSync is this
+            // server's clock, which can run ahead of the vendor's -- either would otherwise
+            // drop a real change for good.
             const lastSync = link.modifiedAt?.[system];
-            const notUpdated =
-              lastSync !== undefined &&
-              Number.isFinite(Date.parse(record.meta.modifiedAt)) &&
-              Number.isFinite(Date.parse(lastSync)) &&
-              Date.parse(record.meta.modifiedAt) <= Date.parse(lastSync);
+            const modifiedMs = Date.parse(record.meta.modifiedAt);
+            const lastSyncMs = lastSync === undefined ? Number.NaN : Date.parse(lastSync);
+            const clearlyOlder =
+              Number.isFinite(modifiedMs) &&
+              Number.isFinite(lastSyncMs) &&
+              modifiedMs < lastSyncMs - POLL_CLOCK_SKEW_ALLOWANCE_MS;
             const contentUnchanged = hashMatches(link.hashes?.[system], record.fields);
-            if (notUpdated || contentUnchanged) {
+            if (contentUnchanged || clearlyOlder) {
               continue;
             }
           }
         }
         pageEvents.push({
-          eventId: `poll:${system}:${type}:${record.meta.sourceId}:${record.meta.modifiedAt}`,
+          // The content fingerprint keeps two edits stamped with the same second distinct.
+          eventId: `poll:${system}:${type}:${record.meta.sourceId}:${record.meta.modifiedAt}:${contentHash(record.fields).slice(-16)}`,
           system,
           type,
           sourceId: record.meta.sourceId,

@@ -20,5 +20,8 @@ USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 # Web process; run the same image with `node dist/worker.js` for workers and
-# `node dist/db/migrate.js` as the release (migration) step.
+# `node dist/db/migrate.js` as the release (migration) step. The worker has no HTTP
+# listener, so run worker containers with the healthcheck disabled or overridden
+# (`docker run --no-healthcheck`, `healthcheck: disable: true` in Compose, or a
+# process-liveness probe in Kubernetes) -- otherwise they always report unhealthy.
 CMD ["node", "dist/server.js"]

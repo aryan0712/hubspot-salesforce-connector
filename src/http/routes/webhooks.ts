@@ -21,6 +21,9 @@ import type { RouteContext } from '../context.js';
 export function webhookRoutes(ctx: RouteContext): { router: Router; webhookIngress: WebhookIngress } {
   const router = Router();
   const { app, rootApp, runtime, options, accountRoutes } = ctx;
+  // Production refuses legacy body-only Salesforce signatures (no timestamp or nonce, so a
+  // captured delivery replays forever) unless SF_WEBHOOK_SIGNATURE=compat is set explicitly.
+  const salesforceSignatureMode = env.SF_WEBHOOK_SIGNATURE ?? (runtime.production ? 'v2' : 'compat');
   const allowUnsigned = options.webhooks?.allowUnsigned ?? env.ALLOW_UNSIGNED_WEBHOOKS;
 
   const safely = async <T>(fn: () => Promise<T>): Promise<T | undefined> => {
@@ -51,7 +54,7 @@ export function webhookRoutes(ctx: RouteContext): { router: Router; webhookIngre
   };
   const webhookIngress = new WebhookIngress({
     publicBaseUrl: runtime.publicBaseUrl,
-    salesforceMode: options.webhooks?.salesforceMode ?? env.SF_WEBHOOK_SIGNATURE,
+    salesforceMode: options.webhooks?.salesforceMode ?? salesforceSignatureMode,
     allowUnsigned,
     maxBacklog: options.webhooks?.maxBacklog ?? env.WEBHOOK_MAX_BACKLOG,
     now: options.webhooks?.now,
@@ -102,7 +105,7 @@ export function webhookRoutes(ctx: RouteContext): { router: Router; webhookIngre
     res.json({
       endpoint: `${runtime.publicBaseUrl.replace(/\/$/, '')}/webhooks/salesforce`,
       signature: 'v2',
-      mode: options.webhooks?.salesforceMode ?? env.SF_WEBHOOK_SIGNATURE,
+      mode: options.webhooks?.salesforceMode ?? salesforceSignatureMode,
       secretConfigured: Boolean(env.SF_WEBHOOK_SECRET),
       // Multi-tenant: this workspace's own derived secret. Single-tenant: SF_WEBHOOK_SECRET.
       secret: derived,

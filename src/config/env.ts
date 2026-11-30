@@ -18,7 +18,28 @@ const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().default(3000),
   LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
-  PUBLIC_BASE_URL: z.string().url().default('http://localhost:3000'),
+  /**
+   * The externally visible origin (scheme + host[:port]) — OAuth redirect URIs, cookie
+   * security, the API Origin allow-list and HubSpot webhook signatures are all derived
+   * from it. Trailing slashes are stripped. Required (non-loopback) in production.
+   */
+  PUBLIC_BASE_URL: z
+    .string()
+    .url()
+    .default('http://localhost:3000')
+    .transform((value) => value.replace(/\/+$/, '')),
+  /**
+   * Express `trust proxy` setting for deployments behind a load balancer/reverse proxy:
+   * a hop count ("1"), "true", or a comma-separated list of trusted addresses/CIDRs.
+   * Unset = trust no proxy (req.ip is the socket peer). Without it, login throttling and
+   * audit IPs see only the proxy's address.
+   */
+  TRUST_PROXY: z.string().optional(),
+  /**
+   * Self-service sign-up (creates a new workspace per sign-up). Only possible with
+   * TENANCY_MODE=multi; defaults to off in production.
+   */
+  SIGNUP_ENABLED: envBoolean.optional(),
   DATABASE_URL: z.string().url().optional(),
   /** TLS to the database with certificate verification (R14). */
   DATABASE_SSL: envBoolean.default(false),
@@ -63,9 +84,10 @@ const schema = z.object({
   ALLOW_UNSIGNED_WEBHOOKS: envBoolean.default(false),
   /**
    * compat: accept the Salesforce sender contract v2 (timestamp + nonce + org id) and the
-   * legacy body-only signature (counted); v2: refuse legacy senders. See docs/WEBHOOKS.md.
+   * legacy body-only signature (counted); v2: refuse legacy senders. Default: v2 in production,
+   * compat elsewhere. See docs/WEBHOOKS.md.
    */
-  SF_WEBHOOK_SIGNATURE: z.enum(['compat', 'v2']).default('compat'),
+  SF_WEBHOOK_SIGNATURE: z.enum(['compat', 'v2']).optional(),
   /** Pending webhook inbox rows per workspace above which deliveries get 503 (retry). */
   WEBHOOK_MAX_BACKLOG: z.coerce.number().int().positive().default(100_000),
   /**

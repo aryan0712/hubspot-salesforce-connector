@@ -14,7 +14,7 @@ npm install
 npm run lint              # ESLint (correctness + architectural layer boundaries)
 npm run typecheck         # tsc --noEmit against src/
 npm run typecheck:test    # tsc --noEmit against src/ + test/ (vitest itself does not typecheck)
-npm test                  # vitest run — 35 files / 314 tests, no credentials needed
+npm test                  # vitest run — 39 files / 387 tests, no credentials needed
 npm run test:browser      # real Chrome/Edge against the HTTP app (playwright-core)
 npm run scan:secrets      # tracked/new files for credentials
 npm run demo              # end-to-end demo against in-memory mock CRMs

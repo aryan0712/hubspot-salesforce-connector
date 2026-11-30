@@ -22,7 +22,9 @@
         "crm.objects.custom.read",
         "crm.objects.custom.write"
       ],
-      "optionalScopes": [],
+      "optionalScopes": [
+        "analytics.behavioral_events.send"
+      ],
       "conditionallyRequiredScopes": []
     },
     "permittedUrls": {

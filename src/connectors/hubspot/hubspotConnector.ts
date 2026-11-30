@@ -61,6 +61,31 @@ export class HubSpotConnector implements CRMConnector {
   private http!: AxiosInstance;
   private appSecret: string;
   private readonly searchLimiter = new RateLimiter(5);
+  private readonly propertyTypeCache = new Map<string, { at: number; types: Map<string, HsPropertyType> }>();
+
+  /**
+   * Property name -> HubSpot type for an object, cached for PROPERTY_TYPE_TTL_MS. Write
+   * coercion is driven by these real types; undefined when the properties call fails, in
+   * which case writes fall back to the legacy name heuristics.
+   */
+  private async propertyTypes(object: string): Promise<Map<string, HsPropertyType> | undefined> {
+    const cached = this.propertyTypeCache.get(object);
+    if (cached && Date.now() - cached.at < PROPERTY_TYPE_TTL_MS) return cached.types;
+    try {
+      const { data } = await this.http.get(`/crm/v3/properties/${encodeURIComponent(object)}`);
+      const types = new Map<string, HsPropertyType>(
+        ((data?.results ?? []) as HsProperty[]).map((property) => [
+          property.name,
+          { type: property.type, options: property.options?.map((option) => option.value) },
+        ]),
+      );
+      this.propertyTypeCache.set(object, { at: Date.now(), types });
+      return types;
+    } catch (err) {
+      logger.debug({ err, object }, 'HubSpot properties for write coercion failed; using name heuristics');
+      return undefined;
+    }
+  }
   // Resolves a webhook's numeric objectTypeId back to HubSpot's object type name. Seeded with
   // the standard-object ids (constant across every portal) and extended from /crm/v3/schemas
   // whenever listObjects() runs, so custom objects resolve too once discovered at least once.
@@ -426,12 +451,87 @@ export class HubSpotConnector implements CRMConnector {
     _options: WriteOptions = {},
   ): Promise<UpsertResult & { conditional: boolean }> {
     const object = this.config.requireNativeObjectName('hubspot', type);
-    if (targetId) {
-      await this.http.patch(`/crm/v3/objects/${object}/${targetId}`, { properties: payload });
-      return { system: this.system, type, targetId, operation: 'updated', conditional: false };
+    const properties = sanitizeHubSpotProperties(payload, await this.propertyTypes(object));
+    try {
+      if (targetId) {
+        await this.http.patch(`/crm/v3/objects/${object}/${targetId}`, { properties });
+        return { system: this.system, type, targetId, operation: 'updated', conditional: false };
+      }
+      const { data } = await this.http.post(`/crm/v3/objects/${object}`, { properties });
+      return { system: this.system, type, targetId: data.id, operation: 'created', conditional: false };
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err) && err.response?.data) {
+        const hsData = err.response.data as {
+          message?: string;
+          errors?: Array<{
+            message?: string;
+            error?: string;
+            name?: string;
+            context?: Record<string, unknown>;
+          }>;
+        };
+        const rules = this.config.fieldRules('hubspot', type);
+        let detail = hsData.errors?.map((e) => {
+          const prop =
+            (e.context?.propertyName as string[] | undefined)?.[0] ??
+            (e.context?.invalidPropertyName as string[] | undefined)?.[0] ??
+            (e.context?.missingRequiredProperty as string[] | undefined)?.[0] ??
+            e.name;
+          const msg = e.message || e.error || 'invalid value';
+          if (!prop) return msg;
+          const rule = rules.find((r) => r.native === prop);
+          const canonicalField = rule?.canonical;
+          const fieldDesc = canonicalField && canonicalField !== prop
+            ? `"${canonicalField}" (native: "${prop}")`
+            : `"${prop}"`;
+          const rawVal = properties[prop];
+          const valDesc = rawVal !== undefined ? ` (value: ${JSON.stringify(rawVal)})` : '';
+          return `Field ${fieldDesc}${valDesc}: ${msg}`;
+        }).filter(Boolean).join('; ');
+
+        if (!detail && hsData.message) {
+          const embeddedMatch = hsData.message.match(/Property values were not valid:\s*(\[[\s\S]*\])/i);
+          if (embeddedMatch?.[1]) {
+            try {
+              const parsed = JSON.parse(embeddedMatch[1]) as Array<{ name?: string; message?: string; error?: string }>;
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                detail = parsed.map((e) => {
+                  const prop = e.name;
+                  const errMsg = e.message || e.error || 'invalid value';
+                  if (!prop) return errMsg;
+                  const rule = rules.find((r) => r.native === prop);
+                  const canonicalField = rule?.canonical;
+                  const fieldDesc = canonicalField && canonicalField !== prop
+                    ? `"${canonicalField}" (native: "${prop}")`
+                    : `"${prop}"`;
+                  const rawVal = properties[prop];
+                  const valDesc = rawVal !== undefined ? ` (value: ${JSON.stringify(rawVal)})` : '';
+                  return `Field ${fieldDesc}${valDesc}: ${errMsg}`;
+                }).join('; ');
+              }
+            } catch {
+              // ignore parse error, fall back to hsData.message
+            }
+          }
+        }
+        detail = detail || hsData.message;
+
+        const msg = `HubSpot ${object} write failed (${err.response.status}): ${detail || err.message}`;
+        const enhancedError = Object.assign(new Error(msg), {
+          response: { ...err.response, config: undefined, request: undefined },
+          status: err.response.status,
+          code: err.code,
+          // url/data feed vendor-error explanations; headers carry the bearer token and are
+          // dropped so serializing this error can never leak it.
+          config: err.config ? { ...err.config, headers: undefined } : undefined,
+          // Keep the policy's Retry-After so a 429 is not retried sooner than HubSpot asked.
+          retryAfterMs: (err as { retryAfterMs?: number }).retryAfterMs,
+          isAxiosError: true,
+        });
+        throw enhancedError;
+      }
+      throw err;
     }
-    const { data } = await this.http.post(`/crm/v3/objects/${object}`, { properties: payload });
-    return { system: this.system, type, targetId: data.id, operation: 'created', conditional: false };
   }
 
   async accountIdentity(): Promise<string | undefined> {
@@ -482,32 +582,65 @@ export class HubSpotConnector implements CRMConnector {
   async sendCustomEvent(event: {
     eventName: string;
     objectId?: string;
+    email?: string;
     occurredAt?: string;
     properties?: Record<string, unknown>;
   }): Promise<void> {
-    if (!this.http || !event.eventName || !event.objectId) return;
+    if (!this.http || !event.eventName || (!event.objectId && !event.email)) return;
     const payload: Record<string, unknown> = {
       eventName: event.eventName,
-      objectId: event.objectId,
       occurredAt: event.occurredAt ?? new Date().toISOString(),
     };
+    if (event.objectId) payload.objectId = event.objectId;
+    if (event.email) payload.email = event.email;
     if (event.properties && Object.keys(event.properties).length > 0) {
-      payload.properties = event.properties;
+      // Sanitize properties: ensure values are strings, numbers, or booleans (strip null/undefined/objects)
+      const cleanProps: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(event.properties)) {
+        if (v === undefined || v === null) continue;
+        cleanProps[k] = typeof v === 'object' ? JSON.stringify(v) : v;
+      }
+      payload.properties = cleanProps;
     }
     try {
       await this.http.post('/events/v3/send', payload);
     } catch (err: unknown) {
       if (axios.isAxiosError(err) && err.response?.status === 400 && payload.properties) {
+        logger.warn(
+          {
+            errData: err.response?.data,
+            eventName: event.eventName,
+            objectId: event.objectId,
+          },
+          'HubSpot custom event returned 400, retrying with core properties',
+        );
         try {
-          delete payload.properties;
+          // Keep the event's real status: hardcoding "Success" would record a failed sync as
+          // a success on the record's timeline.
+          const originalStatus = (payload.properties as Record<string, unknown>).sync_status;
+          const coreProps: Record<string, unknown> = {
+            sync_status: originalStatus ?? 'Success',
+          };
+          const fieldsVal =
+            (payload.properties as Record<string, unknown>).fields_updated ||
+            (payload.properties as Record<string, unknown>).updated_fields;
+          if (fieldsVal) coreProps.fields_updated = String(fieldsVal);
+
+          payload.properties = coreProps;
           await this.http.post('/events/v3/send', payload);
           return;
-        } catch (retryErr) {
-          logger.warn(
-            { err: retryErr, eventName: event.eventName, objectId: event.objectId },
-            'HubSpot custom event retry without properties failed',
-          );
-          return;
+        } catch {
+          try {
+            delete payload.properties;
+            await this.http.post('/events/v3/send', payload);
+            return;
+          } catch (retryErr) {
+            logger.warn(
+              { err: retryErr, eventName: event.eventName, objectId: event.objectId },
+              'HubSpot custom event retry without properties failed',
+            );
+            return;
+          }
         }
       }
       logger.warn(
@@ -617,3 +750,130 @@ function compileConditionFilter(
 function lastModifiedPropertyFor(object: string): string {
   return object === 'contacts' || object === 'contact' ? 'lastmodifieddate' : 'hs_lastmodifieddate';
 }
+
+interface HsPropertyType {
+  type: string;
+  options?: string[];
+}
+
+const PROPERTY_TYPE_TTL_MS = 10 * 60_000;
+const HS_DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/;
+const HS_ISO_DATETIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}:?\d{2}|Z)?$/i;
+
+function isBooleanLike(property: HsPropertyType): boolean {
+  if (property.type === 'bool') return true;
+  if (property.type !== 'enumeration' || !property.options?.length) return false;
+  const options = new Set(property.options.map((option) => option.toLowerCase()));
+  return options.size === 2 && options.has('true') && options.has('false');
+}
+
+/**
+ * Coerces a value for a HubSpot property of known type. Only date, datetime and boolean
+ * properties are touched; text properties keep date-looking or yes/no strings verbatim.
+ *  - datetime: ISO/date strings -> epoch milliseconds
+ *  - date: midnight UTC of the calendar date (HubSpot rejects any other time of day)
+ *  - bool / true-false enumeration: yes/no -> "true"/"false"
+ */
+function coerceForHubSpotType(property: HsPropertyType, value: FieldValue): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (property.type === 'date') {
+    const match = HS_DATE_ONLY.exec(trimmed);
+    return match ? Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) : value;
+  }
+  if (property.type === 'datetime') {
+    if (HS_ISO_DATETIME.test(trimmed) || /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const parsed = Date.parse(trimmed);
+      return Number.isNaN(parsed) ? value : parsed;
+    }
+    return value;
+  }
+  if (isBooleanLike(property)) {
+    const lower = trimmed.toLowerCase();
+    if (lower === 'yes') return 'true';
+    if (lower === 'no') return 'false';
+  }
+  return value;
+}
+
+export function sanitizeHubSpotProperties(
+  payload: Record<string, FieldValue>,
+  propertyTypes?: Map<string, HsPropertyType>,
+): Record<string, unknown> {
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(payload)) {
+    if (val === undefined || val === null) {
+      sanitized[key] = null;
+      continue;
+    }
+    const property = propertyTypes?.get(key);
+    if (property && typeof val !== 'object') {
+      // Real property metadata wins over the name heuristics below.
+      sanitized[key] = coerceForHubSpotType(property, val);
+      continue;
+    }
+    // Handle compound address or nested objects accidentally passed as [object Object]
+    if (typeof val === 'object') {
+      const maybeAddr = val as Record<string, unknown>;
+      if (typeof maybeAddr.street === 'string' || typeof maybeAddr.city === 'string') {
+        sanitized[key] = [maybeAddr.street, maybeAddr.city, maybeAddr.state, maybeAddr.postalCode, maybeAddr.country]
+          .filter(Boolean)
+          .join(', ');
+      } else {
+        sanitized[key] = JSON.stringify(val);
+      }
+      continue;
+    }
+    // Defensive coercion for boolean checkbox values:
+    // HubSpot rejects "yes"/"no" with "was not one of the allowed options: [true, false]".
+    // If a value is "yes" or "no" on a checkbox/boolean/opt-out/custom field, coerce to "true"/"false".
+    if (typeof val === 'string') {
+      const lowerKey = key.toLowerCase();
+      const trimmed = val.trim();
+      const lowerVal = trimmed.toLowerCase();
+      if (lowerVal === 'yes' || lowerVal === 'no') {
+        if (
+          lowerKey.includes('optout') ||
+          lowerKey.includes('opt_out') ||
+          lowerKey.includes('subscribed') ||
+          lowerKey.includes('active') ||
+          lowerKey.includes('sync') ||
+          lowerKey.startsWith('is_') ||
+          lowerKey.startsWith('has_') ||
+          key.startsWith('migrated_00n')
+        ) {
+          sanitized[key] = lowerVal === 'yes' ? 'true' : 'false';
+          continue;
+        }
+      }
+
+      // Auto-coerce date strings to epoch milliseconds:
+      // HubSpot CRM API rejects ISO date strings (e.g. "2026-07-23T12:37:25.000+0000" or "2026-09-21")
+      // on date/datetime fields with "was not a valid long".
+      const isIsoDateTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}:?\d{2}|Z)?$/i.test(trimmed);
+      const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(trimmed);
+      const isDateKey =
+        lowerKey.includes('date') ||
+        lowerKey.includes('time') ||
+        lowerKey.includes('stamp') ||
+        lowerKey.includes('birth') ||
+        lowerKey.includes('dob') ||
+        lowerKey.includes('expir') ||
+        lowerKey.includes('renew') ||
+        lowerKey.includes('start') ||
+        lowerKey.includes('end') ||
+        lowerKey.includes('anniversary') ||
+        lowerKey.includes('deadline');
+      if (isIsoDateTime || (isDateOnly && isDateKey)) {
+        const parsed = Date.parse(trimmed);
+        if (!Number.isNaN(parsed)) {
+          sanitized[key] = parsed;
+          continue;
+        }
+      }
+    }
+    sanitized[key] = val;
+  }
+  return sanitized;
+}
+

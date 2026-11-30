@@ -255,6 +255,7 @@ ${dashboardHeader('connections')}
                   '<li>Enter an event name (e.g. <code>Contact CRM Sync</code>) and finish creating the event.</li>'+
                   '<li>Copy the generated <b>Tracking ID</b> (starts with <code>pe...</code>) from the event details.</li>'+
                   '<li>Select the matching object in the dropdown below, paste your Tracking ID, and click <b>Save Event IDs</b>.</li>'+
+                  '<li><b>Show updated fields on card:</b> Open your event in HubSpot, click the <b>Properties</b> tab, and click <b>Create property</b> for <code>updated_fields</code> (label: <i>Updated Fields</i>), <code>operation</code> (label: <i>Operation</i>), and <code>summary</code> (label: <i>Summary</i>).</li>'+
                 '</ol>'+
               '</details>'+
               '<p style="font-size:12px;color:var(--text-2);margin:0 0 12px;line-height:1.45;">'+

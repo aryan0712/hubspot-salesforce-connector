@@ -2081,11 +2081,20 @@ export function operationsHtml(): string {
       const m8=s.match(/while syncing relationship:\\s*([^)]+)/i);if(m8)return 'Relationship ('+m8[1].trim()+')';
       return '';
     }
+    function extractErrorValueHint(msg){
+      const s=String(msg||'');
+      if(!s)return '';
+      const m1=s.match(/\\bvalue:\\s*("?[^,)]+"?)/i);if(m1)return m1[1].trim();
+      const m2=s.match(/Can't set "[^"]+"\\s+to\\s+("[^"]+")/i);if(m2)return m2[1].trim();
+      return '';
+    }
     function formatJobErrorCell(msg,fallback){
       const text=msg||fallback||'—';
       const field=extractErrorFieldHint(msg);
       if(!field)return esc(text);
-      return '<div style="margin-bottom:4px"><span class="pill ambiguous">Field: '+esc(field)+'</span></div>'+esc(text);
+      const val=extractErrorValueHint(msg);
+      const valPill=val?' <span class="pill" style="margin-left:4px;font-family:monospace;background:var(--bg-subtle,#e2e8f0)">Value: '+esc(val)+'</span>':'';
+      return '<div style="margin-bottom:4px"><span class="pill ambiguous">Field: '+esc(field)+'</span>'+valPill+'</div>'+esc(text);
     }
     async function loadSyncConflicts(){const r=await api('/api/sync/jobs?limit=200');rememberJobs(r.entries);const entries=r.entries.filter(job=>job.status==='manual_review'||job.status==='dead_letter');
       $('conflicts').innerHTML=entries.length?entries.map(j=>{const c=jobRowCells(j,true);return '<tr>'+c.select+'<td>'+jobStatusBadge(j)+'</td><td class="muted" style="white-space:nowrap">'+esc(formatJobDateTime(j))+'</td><td>'+esc(j.event.system+' '+j.event.type+' '+j.event.changeType)+'<br><span class="muted">'+esc(j.event.sourceId)+'</span></td><td>'+j.attempts+'</td><td>'+formatJobErrorCell(j.lastError,'Operator review required')+'</td><td>'+c.actions+'</td></tr>'}).join(''):'<tr><td colspan="7" class="empty">No conflicts or manual reviews waiting.</td></tr>';
@@ -2108,6 +2117,7 @@ export function operationsHtml(): string {
       const sysLabel=j.event.system==='salesforce'?'Salesforce':'HubSpot';
       const targetLabel=j.event.system==='salesforce'?'HubSpot':'Salesforce';
       const fieldHint=extractErrorFieldHint(j.lastError);
+      const valHint=extractErrorValueHint(j.lastError);
       $('manual-review-status').textContent=j.status;
       $('manual-review-status').className='pill '+j.status;
       $('manual-review-meta').innerHTML=
@@ -2116,6 +2126,7 @@ export function operationsHtml(): string {
         '<div><span>Source record ID</span><b><code>'+esc(j.event.sourceId)+'</code></b></div>'+
         '<div><span>Date &amp; time</span><b>'+esc(formatJobDateTime(j))+'</b></div>'+
         '<div><span>Affected field(s)</span><b>'+esc(fieldHint||'Not specified by CRM')+'</b></div>'+
+        (valHint?'<div><span>Offending value</span><b><code>'+esc(valHint)+'</code></b></div>':'')+
         '<div><span>Attempts / Job ID</span><b>'+esc(j.attempts+' · '+j.id.slice(0,8))+'</b></div>';
       $('manual-review-reason').textContent=j.lastError||'Operator review required before proceeding.';
       const isDelete=j.status==='manual_review'&&j.event.changeType==='deleted';

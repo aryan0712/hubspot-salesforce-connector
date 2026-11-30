@@ -93,7 +93,7 @@ async function main(): Promise<void> {
   if (alreadyRunning) {
     logger.info({ port: 5432, database: databaseName }, 'project-local PostgreSQL is already running');
     await ensureDatabase();
-    await new Promise<void>(() => undefined);
+    setInterval(() => {}, 60_000);
     return;
   }
 
@@ -108,7 +108,7 @@ async function main(): Promise<void> {
     { port: 5432, database: databaseName },
     'project-local PostgreSQL is ready; stop with Ctrl+C',
   );
-  await new Promise<void>(() => undefined);
+  setInterval(() => {}, 60_000);
 }
 
 main().catch((err) => {

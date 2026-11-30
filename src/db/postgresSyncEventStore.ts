@@ -239,14 +239,18 @@ export class PostgresSyncEventStore implements SyncEventStore {
     });
   }
 
-  async recoverStale(olderThan: string): Promise<number> {
+  async recoverStale(olderThan: string, maxAttempts?: number): Promise<number> {
     return this.db.tenant(this.tenantId, async (client) => {
+      // A job that has used every attempt is dead-lettered: one that crashes or hangs its
+      // worker each time would otherwise be re-queued forever.
       const result = await client.query(
-        `UPDATE sync_events SET status = 'retry', next_attempt_at = now(),
+        `UPDATE sync_events
+            SET status = CASE WHEN $3::int IS NOT NULL AND attempts >= $3::int THEN 'dead_letter' ELSE 'retry' END,
+                next_attempt_at = now(),
                 locked_at = NULL, locked_by = NULL, lease_token = NULL, updated_at = now(),
                 last_error = coalesce(last_error, 'worker lease expired')
          WHERE tenant_id = $1 AND status = 'processing' AND locked_at < $2`,
-        [this.tenantId, olderThan],
+        [this.tenantId, olderThan, maxAttempts ?? null],
       );
       return result.rowCount ?? 0;
     });

@@ -281,6 +281,7 @@ export class MockConnector implements CRMConnector {
   readonly customEventsSent: Array<{
     eventName: string;
     objectId?: string;
+    email?: string;
     occurredAt?: string;
     properties?: Record<string, unknown>;
   }> = [];
@@ -288,6 +289,7 @@ export class MockConnector implements CRMConnector {
   async sendCustomEvent(event: {
     eventName: string;
     objectId?: string;
+    email?: string;
     occurredAt?: string;
     properties?: Record<string, unknown>;
   }): Promise<void> {

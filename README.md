@@ -168,7 +168,7 @@ npm run audit:deps        # production dependency advisories
 
 `npm test` uses mock connectors and an isolated, embedded-per-file PostgreSQL cluster —
 CRM credentials, Docker, and the developer database are not required. As of this writing:
-35 test files / 314 tests pass (2 load-only tests are gated behind `RUN_LOAD_TESTS=1`,
+39 test files / 387 tests pass (load-only tests are gated behind `RUN_LOAD_TESTS=1`,
 run via `npm run test:load` and `npm run test:load:webhooks`); `npm run test:browser` runs
 10 further tests in a real browser. See
 [docs/REMEDIATION_PLAN.md](docs/REMEDIATION_PLAN.md) for load-test throughput numbers and

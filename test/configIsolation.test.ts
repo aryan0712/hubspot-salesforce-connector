@@ -10,7 +10,9 @@ import { FileMappingStore } from '../src/core/mappingStore.js';
 import { MockConnector } from '../src/connectors/mock/mockConnector.js';
 import {
   assertSafeRuntime,
+  parseTrustProxy,
   resolveRuntimePolicy,
+  signupAllowed,
   UnsafeRuntimeError,
   type RuntimePolicy,
 } from '../src/security/runtimeGuard.js';
@@ -205,7 +207,30 @@ describe('R01 production guards', () => {
 
   it('rejects production without authentication', () => {
     expect(() => assertSafeRuntime(policy({ production: true }))).toThrow(UnsafeRuntimeError);
-    expect(() => assertSafeRuntime(policy({ production: true, authRequired: true }))).not.toThrow();
+    expect(() =>
+      assertSafeRuntime(policy({ production: true, authRequired: true, publicBaseUrl: 'https://crm-sync.example.com' })),
+    ).not.toThrow();
+  });
+
+  it('rejects production left on the localhost PUBLIC_BASE_URL default', () => {
+    expect(() => assertSafeRuntime(policy({ production: true, authRequired: true }))).toThrow(/PUBLIC_BASE_URL/);
+  });
+
+  it('only serves self-service sign-up in multi-tenant mode, off by default in production', () => {
+    expect(signupAllowed(policy({ authRequired: true }))).toBe(false);
+    expect(signupAllowed(policy({ authRequired: true, multiTenant: true }))).toBe(true);
+    expect(signupAllowed(policy({ authRequired: true, multiTenant: true, production: true }))).toBe(false);
+    expect(
+      signupAllowed(policy({ authRequired: true, multiTenant: true, production: true, signupEnabled: true })),
+    ).toBe(true);
+    expect(signupAllowed(policy({ authRequired: true, signupEnabled: true }))).toBe(false);
+  });
+
+  it('parses TRUST_PROXY', () => {
+    expect(parseTrustProxy(undefined)).toBeUndefined();
+    expect(parseTrustProxy('1')).toBe(1);
+    expect(parseTrustProxy('true')).toBe(true);
+    expect(parseTrustProxy('10.0.0.0/8, 127.0.0.1')).toBe('10.0.0.0/8, 127.0.0.1');
   });
 
   it('rejects a non-loopback public URL without authentication', () => {
@@ -239,7 +264,12 @@ describe('R01 production guards', () => {
   it('does not mount demo routes in production and mounts them locally', async () => {
     const app = await createApp({ mock: true });
     const production = await buildHttpApp(app, {
-      runtime: policy({ production: true, authRequired: true, demoRoutes: false }),
+      runtime: policy({
+        production: true,
+        authRequired: true,
+        demoRoutes: false,
+        publicBaseUrl: 'https://crm-sync.example.com',
+      }),
     });
     const local = await buildHttpApp(app, {
       runtime: policy({}),

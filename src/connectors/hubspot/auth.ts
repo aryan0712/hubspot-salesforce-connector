@@ -36,12 +36,33 @@ const SCOPES = [
   'crm.objects.custom.read',
   'crm.objects.custom.write',
   'crm.schemas.custom.read',
-  'crm.objects.custom.highly_sensitive.read.v2',
-  'crm.objects.custom.highly_sensitive.write.v2',
-  'crm.objects.custom.sensitive.read.v2',
-  'crm.objects.custom.sensitive.write.v2',
 ];
-let refreshInFlight: Promise<string> | undefined;
+/**
+ * Requested but not required: custom timeline events (POST /events/v3/send) need it, but
+ * portals without it (lower tiers, or connections made before it was added) must still be
+ * able to install and sync -- sendCustomEvent already degrades to a logged warning.
+ */
+const OPTIONAL_SCOPES = ['analytics.behavioral_events.send'];
+/**
+ * One in-flight refresh per connection, shared by its concurrent callers. Keyed by the
+ * connection's refresh token (never logged) rather than a single module-wide promise: in
+ * multi-tenant mode two workspaces refreshing at once must never receive each other's
+ * access token (or, for Salesforce, instance URL).
+ */
+const refreshesInFlight = new Map<string, Promise<string>>();
+const TOKEN_TIMEOUT_MS = 30_000;
+
+function singleFlightRefresh(conn: Connection): Promise<string> {
+  const key = conn.refreshToken;
+  let pending = refreshesInFlight.get(key);
+  if (!pending) {
+    pending = refreshAccessToken(conn).finally(() => {
+      refreshesInFlight.delete(key);
+    });
+    refreshesInFlight.set(key, pending);
+  }
+  return pending;
+}
 
 /** App credentials: browser-entered settings take precedence over env vars. */
 async function creds(): Promise<{ clientId: string; clientSecret: string }> {
@@ -75,6 +96,7 @@ export async function hubspotAuthUrl(_environment: Environment, state: string, c
   u.searchParams.set('client_id', credentials.clientId);
   u.searchParams.set('redirect_uri', redirectUri());
   u.searchParams.set('scope', SCOPES.join(' '));
+  u.searchParams.set('optional_scope', OPTIONAL_SCOPES.join(' '));
   u.searchParams.set('state', state);
   if (codeChallenge) {
     u.searchParams.set('code_challenge', codeChallenge);
@@ -97,7 +119,7 @@ export async function exchangeCode(environment: Environment, code: string, codeV
     code,
   };
   if (codeVerifier) body.code_verifier = codeVerifier;
-  const { data } = await axios.post(TOKEN, new URLSearchParams(body));
+  const { data } = await axios.post(TOKEN, new URLSearchParams(body), { timeout: TOKEN_TIMEOUT_MS });
   const hub = await hubInfo(data.access_token);
   logger.info({ environment }, 'HubSpot authorization exchanged');
   return {
@@ -130,12 +152,7 @@ export async function getAccessToken(): Promise<string> {
   if (conn.accessToken && conn.expiresAt && conn.expiresAt > Date.now() + 60_000) {
     return conn.accessToken;
   }
-  if (!refreshInFlight) {
-    refreshInFlight = refreshAccessToken(conn).finally(() => {
-      refreshInFlight = undefined;
-    });
-  }
-  return refreshInFlight;
+  return singleFlightRefresh(conn);
 }
 
 /**
@@ -151,12 +168,7 @@ export async function refreshAfterRejection(rejectedToken: string): Promise<stri
   if (conn.accessToken && conn.accessToken !== rejectedToken && (conn.expiresAt ?? 0) > Date.now() + 60_000) {
     return conn.accessToken;
   }
-  if (!refreshInFlight) {
-    refreshInFlight = refreshAccessToken({ ...conn, accessToken: undefined, expiresAt: undefined }).finally(() => {
-      refreshInFlight = undefined;
-    });
-  }
-  return refreshInFlight;
+  return singleFlightRefresh({ ...conn, accessToken: undefined, expiresAt: undefined });
 }
 
 async function refreshAccessToken(conn: Connection): Promise<string> {
@@ -175,6 +187,7 @@ async function refreshAccessToken(conn: Connection): Promise<string> {
         client_secret: credentials.clientSecret,
         refresh_token: conn.refreshToken,
       }),
+      { timeout: TOKEN_TIMEOUT_MS },
     );
     data = response.data;
   } catch (error) {
@@ -196,7 +209,9 @@ async function refreshAccessToken(conn: Connection): Promise<string> {
 /** Look up the portal's domain for a friendly UI label. */
 async function hubInfo(accessToken: string): Promise<{ label?: string; id?: string }> {
   try {
-    const { data } = await axios.get(`https://api.hubapi.com/oauth/v1/access-tokens/${accessToken}`);
+    const { data } = await axios.get(`https://api.hubapi.com/oauth/v1/access-tokens/${accessToken}`, {
+      timeout: TOKEN_TIMEOUT_MS,
+    });
     return {
       label: data.hub_domain ?? (data.hub_id ? `Hub ${data.hub_id}` : undefined),
       id: data.hub_id !== undefined ? String(data.hub_id) : undefined,

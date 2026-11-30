@@ -206,6 +206,7 @@ export interface CRMConnector {
   sendCustomEvent?(event: {
     eventName: string;
     objectId?: string;
+    email?: string;
     occurredAt?: string;
     properties?: Record<string, unknown>;
   }): Promise<void>;

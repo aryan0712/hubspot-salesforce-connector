@@ -20,6 +20,7 @@ import { oauthRoutes } from './http/routes/oauth.js';
 import { sessionRoutes } from './http/routes/session.js';
 import { pageRoutes } from './http/routes/pages.js';
 import { authRoutes } from './http/routes/auth.js';
+import { profileRoutes } from './http/routes/profile.js';
 import { demoRoutes } from './http/routes/demo.js';
 import { mappingRoutes } from './http/routes/mappings.js';
 import { syncRoutes } from './http/routes/sync.js';
@@ -38,6 +39,7 @@ import {
   SessionService,
 } from './security/identity.js';
 import { PostgresIdentityStore } from './db/postgresIdentityStore.js';
+import { TenantRepository } from './db/tenantRepository.js';
 import { TenantApiKeyVerifier } from './db/operationsRepository.js';
 import { runInTenant } from './core/tenantScope.js';
 import { requestScopedApp, runWithApp, currentApp, type TenantApps } from './tenancy.js';
@@ -194,6 +196,9 @@ export async function buildHttpApp(rootApp: App, options: HttpAppOptions = {}): 
   const server = express();
   const apiOrigins = allowedApiOrigins(runtime.publicBaseUrl);
   server.disable('x-powered-by');
+  // Behind a load balancer, req.ip (login throttling, sessions, audit) must be the client's
+  // address, not the proxy's -- otherwise one attacker's failed logins lock out everyone.
+  if (runtime.trustProxy !== undefined) server.set('trust proxy', runtime.trustProxy);
   server.use((req, res, next) => {
     // A caller-supplied correlation id is kept only if it is safe to log and echo.
     const supplied = req.headers['x-request-id'];
@@ -207,6 +212,7 @@ export async function buildHttpApp(rootApp: App, options: HttpAppOptions = {}): 
     // "Origin: null", which the origin checks rightly refuse) and nothing to other sites.
     res.setHeader('referrer-policy', 'same-origin');
     res.setHeader('permissions-policy', 'camera=(), microphone=(), geolocation=()');
+    if (secureCookies) res.setHeader('strict-transport-security', 'max-age=31536000; includeSubDomains');
     res.setHeader(
       'content-security-policy',
       // R13: no inline scripts or handlers anywhere (page scripts are same-origin assets).
@@ -282,6 +288,14 @@ export async function buildHttpApp(rootApp: App, options: HttpAppOptions = {}): 
     return runWithApp(target, () => (target.scope ? runInTenant(target.scope, () => fn(target)) : fn(target)));
   }
 
+  const tenantRepo = rootApp.db ? new TenantRepository(rootApp.db) : undefined;
+  const createTenant = tenantRepo
+    ? async (slug: string, name: string) => {
+        const t = await tenantRepo.ensure(slug, name);
+        return { id: t.id, slug: t.slug, name: t.name };
+      }
+    : undefined;
+
   const routeContext: RouteContext = {
     app,
     rootApp,
@@ -299,12 +313,14 @@ export async function buildHttpApp(rootApp: App, options: HttpAppOptions = {}): 
     apiOrigins,
     authn,
     bindTenant,
+    createTenant,
   };
 
   const { router: webhookRouter, webhookIngress } = webhookRoutes(routeContext);
 
   server.use(pageRoutes(routeContext));
   server.use(authRoutes(routeContext));
+  server.use(profileRoutes(routeContext));
   server.use(healthRoutes(routeContext));
   server.use(statusRoutes(routeContext));
   server.use(aiSettingsRoutes(routeContext));

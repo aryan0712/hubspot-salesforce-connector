@@ -22,7 +22,26 @@ const LOGIN_URL: Record<Environment, string> = {
   production: 'https://login.salesforce.com',
   sandbox: 'https://test.salesforce.com',
 };
-let refreshInFlight: Promise<{ accessToken: string; instanceUrl: string }> | undefined;
+/**
+ * One in-flight refresh per connection, shared by its concurrent callers. Keyed by the
+ * connection's refresh token (never logged) rather than a single module-wide promise: in
+ * multi-tenant mode two workspaces refreshing at once must never receive each other's
+ * access token (or, for Salesforce, instance URL).
+ */
+const refreshesInFlight = new Map<string, Promise<{ accessToken: string; instanceUrl: string }>>();
+const TOKEN_TIMEOUT_MS = 30_000;
+
+function singleFlightRefresh(conn: Connection): Promise<{ accessToken: string; instanceUrl: string }> {
+  const key = conn.refreshToken;
+  let pending = refreshesInFlight.get(key);
+  if (!pending) {
+    pending = refreshAccessToken(conn).finally(() => {
+      refreshesInFlight.delete(key);
+    });
+    refreshesInFlight.set(key, pending);
+  }
+  return pending;
+}
 
 /** App credentials: browser-entered settings take precedence over env vars. */
 async function creds(): Promise<{ clientId: string; clientSecret: string }> {
@@ -72,13 +91,14 @@ export async function exchangeCode(environment: Environment, code: string, codeV
     grant_type: 'authorization_code',
     code,
     client_id: credentials.clientId,
-    client_secret: credentials.clientSecret,
     redirect_uri: redirectUri(),
   };
+  if (credentials.clientSecret) body.client_secret = credentials.clientSecret;
   if (codeVerifier) body.code_verifier = codeVerifier;
   const { data } = await axios.post(
     `${LOGIN_URL[environment]}/services/oauth2/token`,
     new URLSearchParams(body),
+    { timeout: TOKEN_TIMEOUT_MS },
   );
   logger.info({ environment, instanceUrl: data.instance_url }, 'Salesforce authorization exchanged');
   return {
@@ -119,12 +139,7 @@ export async function getAccessToken(): Promise<{ accessToken: string; instanceU
   if (conn.accessToken && conn.expiresAt && conn.expiresAt > Date.now() + 60_000) {
     return { accessToken: conn.accessToken, instanceUrl: conn.instanceUrl ?? '' };
   }
-  if (!refreshInFlight) {
-    refreshInFlight = refreshAccessToken(conn).finally(() => {
-      refreshInFlight = undefined;
-    });
-  }
-  return refreshInFlight;
+  return singleFlightRefresh(conn);
 }
 
 /**
@@ -141,12 +156,7 @@ export async function refreshAfterRejection(
   if (conn.accessToken && conn.accessToken !== rejectedToken && (conn.expiresAt ?? 0) > Date.now() + 60_000) {
     return { accessToken: conn.accessToken, instanceUrl: conn.instanceUrl ?? '' };
   }
-  if (!refreshInFlight) {
-    refreshInFlight = refreshAccessToken({ ...conn, accessToken: undefined, expiresAt: undefined }).finally(() => {
-      refreshInFlight = undefined;
-    });
-  }
-  return refreshInFlight;
+  return singleFlightRefresh({ ...conn, accessToken: undefined, expiresAt: undefined });
 }
 
 async function refreshAccessToken(
@@ -165,8 +175,9 @@ async function refreshAccessToken(
         grant_type: 'refresh_token',
         refresh_token: conn.refreshToken,
         client_id: credentials.clientId,
-        client_secret: credentials.clientSecret,
+        ...(credentials.clientSecret ? { client_secret: credentials.clientSecret } : {}),
       }),
+      { timeout: TOKEN_TIMEOUT_MS },
     );
     data = response.data;
   } catch (error) {

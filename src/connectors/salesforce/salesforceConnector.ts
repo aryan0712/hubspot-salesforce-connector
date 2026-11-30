@@ -52,6 +52,27 @@ export class SalesforceConnector implements CRMConnector {
     private readonly tenantKey = 'local',
   ) {}
 
+  private readonly fieldTypeCache = new Map<string, { at: number; types: Map<string, string> }>();
+
+  /**
+   * Field name -> Salesforce field type (date, datetime, double, ...) for an sObject, cached
+   * for FIELD_TYPE_TTL_MS. Payload coercion is driven by these real types; undefined when the
+   * describe call fails, in which case writes fall back to the legacy name heuristic.
+   */
+  private async fieldTypes(sobject: string): Promise<Map<string, string> | undefined> {
+    const cached = this.fieldTypeCache.get(sobject);
+    if (cached && Date.now() - cached.at < FIELD_TYPE_TTL_MS) return cached.types;
+    try {
+      const { data } = await this.http.get(`/sobjects/${encodeURIComponent(sobject)}/describe`);
+      const types = new Map(((data?.fields ?? []) as SfField[]).map((field) => [field.name, field.type]));
+      this.fieldTypeCache.set(sobject, { at: Date.now(), types });
+      return types;
+    } catch (err) {
+      logger.debug({ err, sobject }, 'Salesforce describe for write coercion failed; using name heuristic');
+      return undefined;
+    }
+  }
+
   /** Circuit/health state of this connector's vendor calls (R07). */
   health(): ConnectorHealth | undefined {
     return this.policy?.health();
@@ -342,7 +363,7 @@ export class SalesforceConnector implements CRMConnector {
     options: WriteOptions = {},
   ): Promise<UpsertResult & { conditional: boolean }> {
     const sobject = this.config.requireNativeObjectName('salesforce', type);
-    const cleaned = cleanSalesforcePayload(payload, Boolean(targetId));
+    const cleaned = cleanSalesforcePayload(payload, Boolean(targetId), await this.fieldTypes(sobject));
     if (targetId) {
       const conditional = Boolean(options.ifUnmodifiedSince);
       try {
@@ -512,9 +533,39 @@ function escapeSoql(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
-function cleanSalesforcePayload(
+const FIELD_TYPE_TTL_MS = 10 * 60_000;
+const DATE_ONLY = /^(\d{4}-\d{2}-\d{2})(?:$|T)/;
+
+/**
+ * Coerces a value for a Salesforce field of known type. Only date/datetime fields are
+ * touched: epoch milliseconds become ISO strings, and a Date field gets just its
+ * YYYY-MM-DD (a full datetime is rejected there). Everything else passes through.
+ */
+function coerceForSalesforceType(sfType: string, value: FieldValue): FieldValue {
+  if (sfType === 'date') {
+    if (typeof value === 'number' && Number.isFinite(value)) return new Date(value).toISOString().slice(0, 10);
+    if (typeof value === 'string') {
+      const match = DATE_ONLY.exec(value.trim());
+      if (match) return match[1]!;
+    }
+    return value;
+  }
+  if (sfType === 'datetime' && typeof value === 'number' && Number.isFinite(value)) {
+    return new Date(value).toISOString();
+  }
+  return value;
+}
+
+/** Legacy fallback when field types are unavailable: guesses date fields by name. */
+function looksLikeDateField(key: string): boolean {
+  const lower = key.toLowerCase();
+  return lower.includes('date') || lower.includes('time') || lower.includes('birth');
+}
+
+export function cleanSalesforcePayload(
   payload: Record<string, FieldValue>,
   isUpdate: boolean,
+  fieldTypes?: Map<string, string>,
 ): Record<string, FieldValue> {
   const out: Record<string, FieldValue> = {};
   for (const [key, value] of Object.entries(payload)) {
@@ -530,6 +581,19 @@ function cleanSalesforcePayload(
     // On create, omit null or undefined fields so Salesforce doesn't reject fields with defaults or non-nillable constraints.
     if (!isUpdate && (value === null || value === undefined)) {
       continue;
+    }
+    const sfType = fieldTypes?.get(key);
+    if (sfType) {
+      // Real field metadata wins: a number field named e.g. Number_of_Updates__c stays a number.
+      out[key] = coerceForSalesforceType(sfType, value);
+      continue;
+    }
+    if (typeof value === 'number' && looksLikeDateField(key)) {
+      const d = new Date(value);
+      if (!Number.isNaN(d.getTime())) {
+        out[key] = d.toISOString();
+        continue;
+      }
     }
     out[key] = value;
   }

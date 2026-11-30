@@ -4,6 +4,7 @@ export type DashboardSection =
   | 'sync'
   | 'activity'
   | 'settings'
+  | 'profile'
   | 'demo';
 
 export const dashboardShellCss = `
@@ -42,7 +43,9 @@ export const dashboardShellCss = `
   .app-nav a:hover{color:#fff;background:rgba(255,255,255,.1);text-decoration:none}
   .app-nav a.active{color:#fff;background:rgba(255,255,255,.14)}
   .header-actions{display:flex;align-items:center;gap:12px;white-space:nowrap;flex-shrink:0;margin-left:auto}
-  .header-actions .quiet{color:#b6c2ce;font-size:13px}
+  .mobile-nav-link{display:none}
+  .header-actions .quiet{color:#b6c2ce;font-size:13px;padding:6px 10px;border-radius:6px;transition:background .12s,color .12s}
+  .header-actions .quiet.active{color:#fff;background:rgba(255,255,255,.14)}
   .header-actions .quiet:hover{color:#fff;text-decoration:none}
   .signout{margin:0}.signout-btn{background:none;border:0;padding:6px 6px;color:#b6c2ce;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}
   .signout-btn:hover{color:#fff}
@@ -62,7 +65,7 @@ export const dashboardShellCss = `
   .status-dot{width:8px;height:8px;border-radius:50%;background:var(--teal);box-shadow:0 0 0 4px rgba(0,163,141,.16);flex-shrink:0}
   .status-dot.off{background:var(--muted);box-shadow:0 0 0 4px rgba(124,152,182,.15)}
   .card,.metric{background:#fff;border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow)}
-  .card{margin-bottom:16px}
+  .card{margin-bottom:16px;min-width:0}
   .card-head{padding:18px 24px;border-bottom:1px solid #eaeff4;display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap}
   .card-body{padding:22px 24px}
   .section-note{margin-left:auto;color:var(--muted);font-size:13px}
@@ -125,7 +128,8 @@ export const dashboardShellCss = `
     .app-header.nav-open .brand::after{transform:rotate(180deg);color:#fff}
     .app-nav{display:none;position:absolute;top:calc(100% - 4px);left:16px;min-width:210px;background:#243342;border:1px solid rgba(255,255,255,.16);border-radius:10px;padding:8px;flex-direction:column;align-items:stretch;gap:3px;box-shadow:0 14px 32px rgba(0,0,0,.38);z-index:160;overflow:visible}
     .app-header.nav-open .app-nav{display:flex}
-    .app-nav a{display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 14px;font-size:13.5px;border-radius:6px}
+    .mobile-nav-link{display:flex}
+        .app-nav a{display:flex;align-items:center;justify-content:space-between;width:100%;padding:10px 14px;font-size:13.5px;border-radius:6px}
     .app-nav a.active::after{content:"●";font-size:8px;color:var(--orange)}
     .header-actions{margin-left:auto;gap:10px}
   }
@@ -144,7 +148,7 @@ export const dashboardShellCss = `
   @media(max-width:480px){
     .app-nav{left:12px;right:12px;min-width:0}
     .header-actions{gap:8px}
-    .header-actions .demo-cta{padding:5px 9px;font-size:11.5px}
+    .header-actions .demo-cta{display:none}
     .signout-btn{font-size:12px}
   }
 `;
@@ -163,8 +167,11 @@ export function dashboardHeader(active: DashboardSection): string {
       ${item('sync', '/ops#sync', 'Sync')}
       ${item('activity', '/ops#activity', 'Activity')}
       ${item('settings', '/ops#settings', 'Settings')}
+      <a class="mobile-nav-link${active === 'profile' ? ' active' : ''}" href="/profile">Profile</a>
+      <a class="mobile-nav-link${active === 'demo' ? ' active' : ''}" href="/demo">Interactive demo</a>
     </nav>
     <div class="header-actions">
+      <a class="quiet${active === 'profile' ? ' active' : ''}" href="/profile">Profile</a>
       <form method="post" action="/auth/logout" class="signout"><button class="signout-btn" type="submit">Sign out</button></form>
       <a class="demo-cta" href="/demo">Open interactive demo</a>
     </div>

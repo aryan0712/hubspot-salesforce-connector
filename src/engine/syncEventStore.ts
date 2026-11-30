@@ -68,7 +68,11 @@ export interface SyncEventStore {
   /** Newest first; `before` continues after the last row of the previous page. */
   list(limit?: number, status?: SyncJobStatus, before?: PageCursor): Promise<SyncJob[]>;
   stats(): Promise<SyncJobStats>;
-  recoverStale(olderThan: string): Promise<number>;
+  /**
+   * Re-queues expired leases. A job that has already used `maxAttempts` is dead-lettered
+   * instead: one that crashes or hangs its worker every time would otherwise loop forever.
+   */
+  recoverStale(olderThan: string, maxAttempts?: number): Promise<number>;
   /** When the oldest change still waiting to be synced was received (stale-sync alerting). */
   oldestPending(): Promise<string | undefined>;
 }
@@ -240,13 +244,14 @@ export class InMemorySyncEventStore implements SyncEventStore {
     return result;
   }
 
-  async recoverStale(olderThan: string): Promise<number> {
+  async recoverStale(olderThan: string, maxAttempts?: number): Promise<number> {
     const cutoff = Date.parse(olderThan);
     let recovered = 0;
     for (const job of this.jobs.values()) {
       if (job.status !== 'processing' || (job.lockedAt ?? 0) >= cutoff) continue;
+      const exhausted = maxAttempts !== undefined && job.attempts >= maxAttempts;
       Object.assign(job, {
-        status: 'retry' as const,
+        status: exhausted ? ('dead_letter' as const) : ('retry' as const),
         nextAttemptAt: new Date().toISOString(),
         leaseToken: undefined,
         lockedAt: undefined,

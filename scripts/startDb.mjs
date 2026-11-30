@@ -48,6 +48,8 @@ async function main() {
   for (let i = 0; i < 40; i++) {
     await new Promise((r) => setTimeout(r, 400));
     if (await isPortOpen(5432)) {
+      // Allow database startup / recovery to finish before handing off to server
+      await new Promise((r) => setTimeout(r, 1200));
       console.log('PostgreSQL is ready!');
       process.exit(0);
     }

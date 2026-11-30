@@ -192,6 +192,15 @@ export class PostgresIdentityStore implements IdentityStore {
     return result.rowCount ?? 0;
   }
 
+  async revokeOtherSessions(userId: string, currentSessionHash: string): Promise<number> {
+    const result = await this.db.pool.query(
+      `UPDATE user_sessions SET revoked_at = now()
+       WHERE user_id = $1 AND token_hash != $2 AND revoked_at IS NULL`,
+      [userId, currentSessionHash],
+    );
+    return result.rowCount ?? 0;
+  }
+
   async recordLoginAttempt(email: string, ip: string, succeeded: boolean): Promise<void> {
     await this.db.pool.query('INSERT INTO login_attempts(email, ip, succeeded) VALUES ($1,$2,$3)', [
       normalizeEmail(email),

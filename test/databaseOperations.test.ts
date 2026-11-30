@@ -98,7 +98,16 @@ describe('R14 timeouts and migrations', () => {
   });
 });
 
-describe('R14 database TLS certificate verification', () => {
+const hasOpenssl = () => {
+  try {
+    execFileSync('openssl', ['version'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+describe.skipIf(!hasOpenssl())('R14 database TLS certificate verification', () => {
   let cluster: EmbeddedPostgres | undefined;
   let dir: string;
   let port: number;

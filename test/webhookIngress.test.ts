@@ -376,7 +376,7 @@ describe('R12 over HTTP (single workspace)', () => {
 
   it('refuses unsigned webhooks in production', async () => {
     await expect(
-      buildHttpApp(app, { runtime: { ...runtime, production: true, authRequired: true }, webhooks: { allowUnsigned: true } }),
+      buildHttpApp(app, { runtime: { ...runtime, production: true, authRequired: true, publicBaseUrl: 'https://crm-sync.example.com' }, webhooks: { allowUnsigned: true } }),
     ).rejects.toBeInstanceOf(UnsafeRuntimeError);
   });
 

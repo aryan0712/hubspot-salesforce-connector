@@ -142,13 +142,29 @@ async function migrationFiles(): Promise<string[]> {
   return (await fs.readdir(MIGRATIONS_DIR)).filter((name) => name.endsWith('.sql')).sort();
 }
 
+async function connectWithRetry(db: PostgresDatabase): Promise<PoolClient> {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    try {
+      return await db.pool.connect();
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      if ((code === '57P03' || code === 'ECONNREFUSED') && attempt < 14) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
+      }
+      throw err;
+    }
+  }
+  return await db.pool.connect();
+}
+
 /**
  * Applies pending migrations (R14): serialized across processes with a session advisory
  * lock (a second process waits, then finds nothing left to do), each migration in its own
  * transaction, without the runtime statement timeout (DDL on large tables may be slow).
  */
 export async function runMigrations(db: PostgresDatabase): Promise<string[]> {
-  const client = await db.pool.connect();
+  const client = await connectWithRetry(db);
   const applied: string[] = [];
   try {
     await client.query('SET statement_timeout = 0');

@@ -26,7 +26,7 @@ three roles:
 | --- | --- | --- |
 | Release step | `node dist/db/migrate.js` | Runs as the schema owner (`DATABASE_MIGRATION_URL`). An advisory lock serializes it, so concurrent deploys cannot race. It grants the runtime role data privileges. |
 | Web | `node dist/server.js` | Use `RUN_WORKERS=false` when workers run separately. |
-| Workers | `node dist/worker.js` | Sync, polling, the webhook inbox, migrations, alert digests and daily retention. Multiple replicas are safe (leases and advisory locks). |
+| Workers | `node dist/worker.js` | Sync, polling, the webhook inbox, migrations, alert digests and daily retention. Job processing is replica-safe (leases and advisory locks), but **run a single worker replica for now**: the scheduled poller and the vendor rate limiters are per process, so N replicas poll every object N times and send up to N× the configured request rate. No HTTP listener: disable or override the image healthcheck for this role. |
 
 Required production settings:
 
@@ -38,7 +38,10 @@ Required production settings:
 | `DATABASE_MIGRATION_URL` | The schema-owner role. |
 | `DATABASE_SSL` | `true`, with `DATABASE_SSL_CA` set to the provider's CA bundle. Certificates and hostnames are verified. `DATABASE_SSL_INSECURE` is refused in production. |
 | `APP_ENCRYPTION_KEY` and `APP_ENCRYPTION_KEY_VERSION` | From the secret manager. |
-| `PUBLIC_BASE_URL` | The exact HTTPS origin. |
+| `PUBLIC_BASE_URL` | The exact HTTPS origin. Production refuses to start on a localhost value. Register `<PUBLIC_BASE_URL>/auth/salesforce/callback` and `/auth/hubspot/callback` with the vendors' OAuth apps. |
+| `TRUST_PROXY` | Behind a load balancer: the hop count (e.g. `1`) or trusted proxy CIDRs, so login throttling and audit logs see client IPs. |
+| `SF_WEBHOOK_SIGNATURE` | Leave unset (defaults to `v2` in production) unless legacy senders still need `compat`. |
+| `SIGNUP_ENABLED` | Leave unset/false unless public self-service sign-up (multi-tenant only) is intended. |
 | `METRICS_TOKEN` | Required for `/metrics`. |
 
 Database timeouts:

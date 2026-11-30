@@ -45,6 +45,8 @@ export interface RouteContext {
    */
   authn: RequestHandler;
   bindTenant: RequestHandler;
+  /** Creates a tenant/workspace in database mode (optional). */
+  createTenant?: (slug: string, name: string) => Promise<{ id: string; slug: string; name: string }>;
 }
 
 export function isSystem(value: string): value is SystemId {

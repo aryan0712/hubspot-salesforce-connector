@@ -6,6 +6,7 @@ import type { MigrationPlanInput } from '../engine/migrationPlanStore.js';
 import type { App } from '../app.js';
 import { PublicError } from '../core/publicError.js';
 import type { AuthContext } from '../security/access.js';
+import { loginHtml } from '../dashboard/authPages.js';
 
 /**
  * Keys an OAuth flow (state, staged pending replacement) to the browser session that
@@ -163,22 +164,5 @@ export function migrationRecordLabel(record: CanonicalRecord): string {
 }
 
 export function loginPage(error?: string): string {
-  const message =
-    error === 'throttled'
-      ? 'Too many failed attempts. Wait a few minutes and try again.'
-      : error === 'invalid'
-        ? 'Email or password is incorrect, or this account has no workspace.'
-        : '';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in</title>
-    <style>body{font:16px system-ui;background:#08101d;color:#edf4ff;display:grid;place-items:center;min-height:100vh;margin:0}
-    form{width:min(420px,calc(100vw - 32px));background:#101b2d;padding:28px;border:1px solid #263752;border-radius:14px;box-sizing:border-box}
-    label{display:block;margin-top:14px;font-size:14px;color:#b9c7dd}
-    input,button{width:100%;box-sizing:border-box;padding:12px;margin-top:6px;border-radius:8px;border:1px solid #263752;font:inherit}
-    input{background:#08101d;color:#fff}button{margin-top:20px;background:#53a6ff;font-weight:700;cursor:pointer}
-    .error{background:#3a1620;border:1px solid #7a2b3b;padding:10px 12px;border-radius:8px}</style></head>
-    <body><form method="post" action="/auth/login"><h1>CRM Sync</h1>
-    ${message ? `<p class="error" role="alert">${message}</p>` : ''}
-    <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>
-    <label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required>
-    <button type="submit">Sign in</button></form></body></html>`;
+  return loginHtml({ error });
 }

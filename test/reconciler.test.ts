@@ -306,6 +306,96 @@ describe('Org -> Object -> Field level conflict resolution hierarchy', () => {
     expect(hs.customEventsSent[0]!.properties?.operation).toBe('Created');
     expect(hs.customEventsSent[0]!.properties?.sync_status).toBe('Success');
     expect(hs.customEventsSent[0]!.properties?.source_id).toBe(sfId);
+    expect(hs.customEventsSent[0]!.properties?.updated_fields).toContain('firstName');
+    expect(hs.customEventsSent[0]!.properties?.summary).toContain('Created');
+  });
+
+  it('excludes system modification, formula, and derivative fields from custom timeline events', async () => {
+    const config = createDefaultConfigContext('timeline-event-filter-test');
+    config.configureFieldRules('salesforce', 'company', [
+      { canonical: 'name', native: 'Name' },
+      { canonical: 'phone', native: 'Phone' },
+      { canonical: 'SystemModstamp', native: 'SystemModstamp' },
+      { canonical: 'LastViewedDate', native: 'LastViewedDate' },
+      { canonical: 'CreatedDate', native: 'CreatedDate' },
+      { canonical: 'gaconnectorTimeSpentonWebsiteformulc', native: 'gaconnectorTimeSpentonWebsiteformulc' },
+      { canonical: 'RPExpireDatec', native: 'RPExpireDatec' },
+      { canonical: 'companyFormula', native: 'FormulaField', readOnly: true },
+    ]);
+    config.configureFieldRules('hubspot', 'company', [
+      { canonical: 'name', native: 'name' },
+      { canonical: 'phone', native: 'phone' },
+      { canonical: 'SystemModstamp', native: 'migrated_systemmodstamp' },
+      { canonical: 'LastViewedDate', native: 'migrated_lastvieweddate' },
+      { canonical: 'CreatedDate', native: 'migrated_createddate' },
+      { canonical: 'gaconnectorTimeSpentonWebsiteformulc', native: 'gaconnector_time_spent_on_website__c' },
+      { canonical: 'RPExpireDatec', native: 'migrated_rpexpiredate' },
+      { canonical: 'companyFormula', native: 'formula_val', readOnly: true },
+    ]);
+
+    const sf = new MockConnector('salesforce', config);
+    const hs = new MockConnector('hubspot', config);
+    const connectors: Record<SystemId, CRMConnector> = { salesforce: sf, hubspot: hs };
+    const idMap = new FileIdMapStore(path.join(os.tmpdir(), `idmap-events-filter-${crypto.randomUUID()}.json`));
+    await idMap.init();
+
+    const reconciler = new Reconciler(connectors, idMap, config, {
+      hubspotCustomEventId: (type) => (type === 'company' ? 'pe246451036_company_crm_sync' : undefined),
+    });
+
+    // 1. Initial create
+    const sfId = sf.seed('company', {
+      name: 'Acme Corp',
+      phone: '111-222',
+      SystemModstamp: '2026-10-23T10:00:00Z',
+      LastViewedDate: '2026-10-23T10:00:00Z',
+      CreatedDate: '2026-09-01T10:00:00Z',
+      gaconnectorTimeSpentonWebsiteformulc: '0:0',
+      RPExpireDatec: '2036-10-23',
+      companyFormula: 'ComputedValue',
+    });
+    const sfRecord1 = (await sf.read('company', sfId))!;
+    await reconciler.reconcile(sfRecord1);
+
+    expect(hs.customEventsSent).toHaveLength(1);
+    const createdEvent = hs.customEventsSent[0]!;
+    expect(createdEvent.properties?.operation).toBe('Created');
+    const createdFields = String(createdEvent.properties?.fields_updated ?? '');
+    expect(createdFields).toContain('name');
+    expect(createdFields).toContain('phone');
+    expect(createdFields).not.toContain('SystemModstamp');
+    expect(createdFields).not.toContain('LastViewedDate');
+    expect(createdFields).not.toContain('CreatedDate');
+    expect(createdFields).not.toContain('gaconnectorTimeSpentonWebsiteformulc');
+    expect(createdFields).not.toContain('RPExpireDatec');
+    expect(createdFields).not.toContain('companyFormula');
+
+    // 2. User updates 2 fields: Name and Phone. Salesforce also updates SystemModstamp, LastViewedDate, and formulas.
+    sf.seed('company', {
+      name: 'Acme Corporation',
+      phone: '333-444',
+      SystemModstamp: '2026-10-23T11:00:00Z',
+      LastViewedDate: '2026-10-23T11:00:00Z',
+      CreatedDate: '2026-09-01T10:00:00Z',
+      gaconnectorTimeSpentonWebsiteformulc: '1:30',
+      RPExpireDatec: '2036-10-24',
+      companyFormula: 'ComputedValue2',
+    }, sfId);
+    const sfRecord2 = (await sf.read('company', sfId))!;
+    await reconciler.reconcile(sfRecord2);
+
+    expect(hs.customEventsSent).toHaveLength(2);
+    const updatedEvent = hs.customEventsSent[1]!;
+    expect(updatedEvent.properties?.operation).toBe('Updated');
+    const updatedFields = String(updatedEvent.properties?.fields_updated ?? '');
+    // Exactly the 2 fields the user updated:
+    expect(updatedFields).toBe('name, phone');
+    expect(updatedEvent.properties?.field_count).toBe('2');
+    expect(updatedFields).not.toContain('SystemModstamp');
+    expect(updatedFields).not.toContain('LastViewedDate');
+    expect(updatedFields).not.toContain('CreatedDate');
+    expect(updatedFields).not.toContain('gaconnectorTimeSpentonWebsiteformulc');
+    expect(updatedFields).not.toContain('RPExpireDatec');
   });
 
   it('self-heals and updates existing record when a write collides on unique migrated_record_id', async () => {
@@ -369,3 +459,65 @@ describe('Org -> Object -> Field level conflict resolution hierarchy', () => {
   });
 });
 
+
+describe('cross-vendor value representations (no ping-pong)', () => {
+  /** Models HubSpot's API: every property comes back as a string, dates as midnight-UTC datetimes. */
+  class StringlyHubSpot extends MockConnector {
+    override async read(type: CanonicalType, sourceId: string) {
+      const record = await super.read(type, sourceId);
+      if (!record) return record;
+      const fields: typeof record.fields = {};
+      for (const [field, value] of Object.entries(record.fields)) {
+        if (typeof value === 'number' || typeof value === 'boolean') fields[field] = String(value);
+        else if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) fields[field] = `${value}T00:00:00Z`;
+        else fields[field] = value;
+      }
+      return { ...record, fields };
+    }
+  }
+
+  it('settles after one round trip instead of writing back and forth forever', async () => {
+    const config = createDefaultConfigContext('stringly-test');
+    const sf = new MockConnector('salesforce', config);
+    const hs = new StringlyHubSpot('hubspot', config);
+    const idMap = new FileIdMapStore(path.join(os.tmpdir(), `idmap-test-${crypto.randomUUID()}.json`));
+    await idMap.init();
+    const reconciler = new Reconciler({ salesforce: sf, hubspot: hs }, idMap, config);
+    const writes: SystemId[] = [];
+    for (const connector of [sf, hs]) {
+      const original = connector.write.bind(connector);
+      connector.write = async (...args: Parameters<typeof original>) => {
+        writes.push(connector.system);
+        return original(...args);
+      };
+    }
+
+    const sfId = sf.seed('deal', { name: 'Big deal', amount: 5000, closeDate: '2026-01-15', stage: 'prospecting' });
+    await reconciler.reconcile((await sf.read('deal', sfId))!);
+    expect(writes).toEqual(['hubspot']);
+    const hsId = (await idMap.bySource('salesforce', sfId))!.ids.hubspot!;
+    const sfBefore = await sf.read('deal', sfId);
+
+    // HubSpot's webhook for our own write, then later polls of both sides.
+    for (let round = 0; round < 3; round++) {
+      await reconciler.reconcile((await hs.read('deal', hsId))!);
+      await reconciler.reconcile((await sf.read('deal', sfId))!);
+    }
+
+    expect(writes).toEqual(['hubspot']);
+    expect((await sf.read('deal', sfId))!.meta.modifiedAt).toBe(sfBefore!.meta.modifiedAt);
+  });
+
+  it('treats equivalent representations as equal but real changes as changes', async () => {
+    const { sameValue } = await import('../src/engine/reconciler.js');
+    expect(sameValue(5000, '5000')).toBe(true);
+    expect(sameValue(true, 'true')).toBe(true);
+    expect(sameValue('2026-01-15', '2026-01-15T00:00:00Z')).toBe(true);
+    expect(sameValue('2026-01-15T10:00:00.000+0000', '2026-01-15T10:00:00Z')).toBe(true);
+    expect(sameValue(null, '')).toBe(true);
+    expect(sameValue(5000, '5001')).toBe(false);
+    expect(sameValue('0123', '123')).toBe(false);
+    expect(sameValue('2026-01-15', '2026-01-15T05:00:00Z')).toBe(false);
+    expect(sameValue(0, null)).toBe(false);
+  });
+});

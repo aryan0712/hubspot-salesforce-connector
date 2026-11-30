@@ -111,8 +111,9 @@ within 5 minutes.
 **Legacy (v1):** `X-Signature: <hex HMAC-SHA256(secret, body)>`.
 
 - There is no freshness or replay protection.
-- It is accepted in the default `SF_WEBHOOK_SIGNATURE=compat` mode, so existing senders
-  keep working, and it is counted as `signature_legacy`.
+- It is accepted in `SF_WEBHOOK_SIGNATURE=compat` mode (the default outside production;
+  production defaults to `v2`), so existing senders keep working, and it is counted as
+  `signature_legacy`.
 - It is accepted only in single-tenant processes, because it names no org to route by.
 - Migrate senders to v2, then set `SF_WEBHOOK_SIGNATURE=v2` to refuse legacy requests.
 

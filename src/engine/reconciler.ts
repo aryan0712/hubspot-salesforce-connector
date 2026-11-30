@@ -16,6 +16,7 @@ import {
   contentHash,
   hashMatches,
   isLegacyHash,
+  NativeIdCollisionError,
   NaturalKeyCollisionError,
   newCanonicalId,
   type IdMapStore,
@@ -137,8 +138,18 @@ export function requiresReview(err: unknown): boolean {
   return (
     err instanceof ReviewRequiredError ||
     err instanceof NaturalKeyCollisionError ||
+    // Two links claiming one native record: retrying cannot fix it, a human must relink.
+    err instanceof NativeIdCollisionError ||
     err instanceof IncompleteCandidateSetError
   );
+}
+
+/** A vendor 404 (the record does not exist), without depending on a connector's client. */
+function isNotFound(err: unknown): boolean {
+  const status =
+    (err as { response?: { status?: number } } | undefined)?.response?.status ??
+    (err as { status?: number } | undefined)?.status;
+  return status === 404;
 }
 
 /** Clock skew tolerated before a vendor timestamp "from the future" is distrusted. */
@@ -512,7 +523,13 @@ export class Reconciler {
     }
     let resolved: Record<string, FieldValue> = source.fields;
     let conflict: ConflictDecision | undefined;
-    if (counterpart && !hashMatches(link.hashes[to], counterpart.fields)) {
+    if (
+      counterpart &&
+      !hashMatches(link.hashes[to], counterpart.fields) &&
+      // Both sides already hold equivalent values (e.g. 5000 vs "5000" after our own write
+      // came back in the other vendor's representation): nothing to resolve.
+      !equivalentFields(source.fields, counterpart.fields)
+    ) {
       const distrust = untrustedTimestamp(source, counterpart, policy.conflict?.strategy);
       if (distrust) throw new ReviewRequiredError(`conflict needs review: ${distrust}`);
       const res = resolve(source, counterpart, { ...policy.conflict, fieldOwners: this.fieldOwners(source.type) });
@@ -907,7 +924,13 @@ export class Reconciler {
 
     if (targetId) link.ids[to] = targetId;
     const resulting = plan.resultFields ?? source.fields;
-    if (targetId) {
+    const wroteTarget = plan.writes?.some((write) => write.system === to) ?? true;
+    if (targetId && !wroteTarget && plan.fingerprints?.target) {
+      // Nothing was written to the destination: remember what it actually holds (in its own
+      // vendor's representation), so its next event is recognised as unchanged instead of
+      // looking different from the source-typed values forever.
+      link.hashes[to] = plan.fingerprints.target;
+    } else if (targetId) {
       link.hashes[to] = contentHash(resulting);
       link.modifiedAt[to] = new Date().toISOString();
     }
@@ -935,15 +958,117 @@ export class Reconciler {
     const hsWrite = plan.writes?.find((w) => w.system === 'hubspot');
     if (hsTargetId && hsEventId && hsWrite && this.connectors.hubspot?.sendCustomEvent) {
       const op = hsWrite.operation === 'create' ? 'Created' : 'Updated';
+
+      // Collect the names and details of the fields that were modified/written
+      const fieldNames: string[] = [];
+      const fieldDetails: string[] = [];
+
+      // Identify read-only fields in field mappings (Salesforce formula/system fields)
+      const sfRules = this.config.fieldRules('salesforce', source.type);
+      const hsRules = this.config.fieldRules('hubspot', source.type);
+      const readOnlyFieldNames = new Set<string>();
+      for (const rule of [...sfRules, ...hsRules]) {
+        if (rule.readOnly) {
+          readOnlyFieldNames.add(rule.canonical.toLowerCase());
+          readOnlyFieldNames.add(rule.native.toLowerCase());
+        }
+      }
+
+      // 1. Primary source: check fields actually written to HubSpot
+      const writtenFields = hsWrite.fields || {};
+      for (const [key, rawVal] of Object.entries(writtenFields)) {
+        if (isIgnoredTimelineField(key, readOnlyFieldNames.has(key.toLowerCase()))) {
+          continue;
+        }
+        // If source value was null/undefined, skip default mismatches
+        if (rawVal === undefined || rawVal === null) {
+          const diff = plan.fieldDiff?.find((d) => d.field === key);
+          if (
+            !diff ||
+            diff.target === null ||
+            diff.target === undefined ||
+            diff.target === '' ||
+            diff.target === 'None' ||
+            diff.target === 0 ||
+            diff.target === 'Unknown'
+          ) {
+            continue;
+          }
+        }
+        fieldNames.push(key);
+        const valStr = rawVal !== undefined && rawVal !== null ? String(rawVal) : '(empty)';
+        fieldDetails.push(`${key}: ${valStr.length > 40 ? valStr.slice(0, 37) + '...' : valStr}`);
+      }
+
+      // 2. If no writtenFields matched (e.g. create or initial link without explicit fields map),
+      // evaluate plan.fieldDiff with the same strict filters:
+      if (fieldNames.length === 0 && plan.fieldDiff && plan.fieldDiff.length > 0) {
+        for (const diff of plan.fieldDiff) {
+          if (isIgnoredTimelineField(diff.field, readOnlyFieldNames.has(diff.field.toLowerCase()))) {
+            continue;
+          }
+          if (
+            (diff.source === null || diff.source === undefined || diff.source === '') &&
+            (diff.target === null ||
+              diff.target === undefined ||
+              diff.target === '' ||
+              diff.target === 'None' ||
+              diff.target === 0 ||
+              diff.target === 'Unknown')
+          ) {
+            continue;
+          }
+          fieldNames.push(diff.field);
+          const valStr = diff.source !== undefined && diff.source !== null ? String(diff.source) : '(empty)';
+          fieldDetails.push(`${diff.field}: ${valStr.length > 40 ? valStr.slice(0, 37) + '...' : valStr}`);
+        }
+      }
+
+      // 3. Fallback to native payload keys if needed
+      if (fieldNames.length === 0) {
+        const payloadKeys = Object.keys(hsWrite.payload || {});
+        for (const key of payloadKeys) {
+          if (!isIgnoredTimelineField(key, readOnlyFieldNames.has(key.toLowerCase()))) {
+            fieldNames.push(key);
+            const rawVal = hsWrite.payload[key];
+            const valStr = rawVal !== undefined && rawVal !== null ? String(rawVal) : '(empty)';
+            fieldDetails.push(`${key}: ${valStr.length > 40 ? valStr.slice(0, 37) + '...' : valStr}`);
+          }
+        }
+      }
+
+      const uniqueFields = Array.from(new Set(fieldNames));
+      const fieldListStr = uniqueFields.length > 0 ? uniqueFields.slice(0, 30).join(', ') : 'Record up to date';
+      const detailStr = fieldDetails.length > 0 ? fieldDetails.slice(0, 15).join('; ') : '';
+      const summaryStr = uniqueFields.length > 0
+        ? `${op} ${uniqueFields.length} field${uniqueFields.length === 1 ? '' : 's'}: ${fieldListStr}`
+        : `${op} record from ${from}`;
+
       const properties: Record<string, unknown> = {
         sync_status: 'Success',
         operation: op,
         source_system: from,
         source_id: source.meta.sourceId,
+        updated_fields: fieldListStr,
+        fields_updated: fieldListStr,
+        changed_fields: fieldListStr,
+        field_count: String(uniqueFields.length),
+        summary: summaryStr,
+        details: detailStr || summaryStr,
       };
+      const email = source.type === 'contact'
+        ? (typeof resulting.email === 'string' && resulting.email
+            ? resulting.email
+            : typeof source.fields.email === 'string' && source.fields.email
+              ? source.fields.email
+              : typeof source.fields.Email === 'string' && source.fields.Email
+                ? source.fields.Email
+                : undefined)
+        : undefined;
       this.connectors.hubspot.sendCustomEvent({
         eventName: hsEventId,
         objectId: hsTargetId,
+        email,
         occurredAt: new Date().toISOString(),
         properties,
       }).catch((err) => {
@@ -1050,7 +1175,21 @@ export class Reconciler {
     const target = this.other(event.system);
     const targetId = link.ids[target];
     if (!targetId) return;
-    await this.connectors[target].remove(event.type, targetId);
+    // A delete can be approved long after it happened, and a CRM merge reports the losing
+    // record as deleted: only cascade while the source record is still actually gone.
+    if (await this.connectors[event.system].read(event.type, event.sourceId)) {
+      throw new ReviewRequiredError(
+        `${event.system} ${event.type} ${event.sourceId} exists again (restored or merged); not deleting its ${target} counterpart`,
+      );
+    }
+    try {
+      await this.connectors[target].remove(event.type, targetId);
+    } catch (err) {
+      // Already gone (e.g. deleted on both sides, or our cascade's own delete event coming
+      // back): the desired end state holds, so record the tombstone instead of retrying a
+      // 404 until the job is dead-lettered.
+      if (!isNotFound(err)) throw err;
+    }
     await this.opts.governance?.tombstone({
       linkId: link.canonicalId,
       type: event.type,
@@ -1246,8 +1385,70 @@ function isBlank(value: FieldValue | undefined): boolean {
   return value === undefined || value === null || value === '';
 }
 
-function sameValue(a: FieldValue | undefined, b: FieldValue | undefined): boolean {
-  return (a ?? null) === (b ?? null);
+/**
+ * Value equality across CRMs. The two vendors represent the same value with different JSON
+ * types -- HubSpot returns every property as a string ("5000", "true"), Salesforce returns
+ * real numbers/booleans, and dates come back as "2026-01-15" from one side and
+ * "2026-01-15T00:00:00Z" from the other. Strict === treated those as changes, so every
+ * round trip produced another write and the two systems updated each other forever.
+ *
+ * Deliberately narrow: two plain strings are only compared as dates (never as numbers, so
+ * "0123" and "123" stay different), and blanks (null/undefined/'') are equal.
+ */
+export function sameValue(a: FieldValue | undefined, b: FieldValue | undefined): boolean {
+  if ((a ?? null) === (b ?? null)) return true;
+  if (isBlank(a) || isBlank(b)) return isBlank(a) && isBlank(b);
+  if (typeof a === 'number' && typeof b === 'string') return numericStringEquals(b, a);
+  if (typeof b === 'number' && typeof a === 'string') return numericStringEquals(a, b);
+  if (typeof a === 'boolean' && typeof b === 'string') return b.trim().toLowerCase() === String(a);
+  if (typeof b === 'boolean' && typeof a === 'string') return a.trim().toLowerCase() === String(b);
+  if (typeof a === 'string' && typeof b === 'string') return sameDateValue(a.trim(), b.trim());
+  return false;
+}
+
+function numericStringEquals(text: string, value: number): boolean {
+  const trimmed = text.trim();
+  return trimmed !== '' && Number.isFinite(value) && Number(trimmed) === value;
+}
+
+const DATE_ONLY_VALUE = /^\d{4}-\d{2}-\d{2}$/;
+const DATETIME_VALUE = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i;
+
+/** Same calendar date / same instant, whatever ISO spelling each vendor used. */
+function sameDateValue(a: string, b: string): boolean {
+  const aDate = DATE_ONLY_VALUE.test(a);
+  const bDate = DATE_ONLY_VALUE.test(b);
+  const aTime = DATETIME_VALUE.exec(a);
+  const bTime = DATETIME_VALUE.exec(b);
+  if (aTime && bTime) {
+    const left = Date.parse(normalizeOffset(a));
+    const right = Date.parse(normalizeOffset(b));
+    return Number.isFinite(left) && left === right;
+  }
+  // A date-only value equals a datetime at midnight UTC on that date (HubSpot's encoding
+  // of a date property / a Salesforce Date synced into a HubSpot datetime).
+  if (aDate && bTime) return isMidnightUtcOn(b, a);
+  if (bDate && aTime) return isMidnightUtcOn(a, b);
+  return false;
+}
+
+function normalizeOffset(value: string): string {
+  // Salesforce writes offsets as +0000; Date.parse needs +00:00.
+  return value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+}
+
+function isMidnightUtcOn(datetime: string, date: string): boolean {
+  const parsed = Date.parse(normalizeOffset(datetime));
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === `${date}T00:00:00.000Z`;
+}
+
+/** True when two canonical records hold equivalent values for every field either has. */
+function equivalentFields(a: Record<string, FieldValue>, b: Record<string, FieldValue>): boolean {
+  const fields = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const field of fields) {
+    if (!sameValue(a[field], b[field])) return false;
+  }
+  return true;
 }
 
 /**
@@ -1293,4 +1494,79 @@ function diffFields(
     .filter((field) => source[field] !== target[field])
     .sort()
     .map((field) => ({ field, source: source[field], target: target[field] }));
+}
+
+/**
+ * Returns true if a field is a system modification/audit field, auto-generated timestamp,
+ * or calculated formula/derivative property that should be excluded from user-facing timeline event cards.
+ */
+function isIgnoredTimelineField(name: string, isReadOnly = false): boolean {
+  if (isReadOnly) return true;
+  const lower = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  // 1. System modification, audit, timestamp, and identity fields
+  const systemKeywords = [
+    'systemmodstamp',
+    'systemmod',
+    'modstamp',
+    'lastmodifieddate',
+    'lastmodifiedby',
+    'lastmodifiedbyid',
+    'lastmodified',
+    'createddate',
+    'createdbyid',
+    'createdby',
+    'lastvieweddate',
+    'lastviewed',
+    'lastreferenceddate',
+    'lastreferenced',
+    'canonicalid',
+    'migratedrecordid',
+    'migratedcreateddate',
+    'migratedsystemmodstamp',
+    'migratedlastvieweddate',
+    'migratedlastreferenceddate',
+    'migratedlastmodifieddate',
+    'hslastmodifieddate',
+    'hscreatedate',
+    'hsobjectid',
+    'objectid',
+    'recordid',
+    'externalid',
+    'id',
+  ];
+
+  if (systemKeywords.some((kw) => lower === kw || lower === `migrated${kw}`)) {
+    return true;
+  }
+  if (
+    lower.endsWith('systemmodstamp') ||
+    lower.endsWith('lastmodifieddate') ||
+    lower.endsWith('lastvieweddate') ||
+    lower.endsWith('lastreferenceddate') ||
+    lower.endsWith('createddate') ||
+    lower.endsWith('modstamp')
+  ) {
+    return true;
+  }
+
+  // 2. Formula, derivative, rollup, and calculated fields (properties updated because of other properties)
+  if (
+    lower.includes('formula') ||
+    lower.includes('formulc') ||
+    lower.includes('formulpc') ||
+    lower.includes('rollup') ||
+    lower.includes('summaryfield') ||
+    lower.endsWith('formulc') ||
+    lower.endsWith('formulpc')
+  ) {
+    return true;
+  }
+
+  // 3. Known integration/derivative tracking prefixes or suffixes
+  if (lower.startsWith('gaconnector') || lower.includes('expiredate')) {
+    return true;
+  }
+
+  return false;
 }

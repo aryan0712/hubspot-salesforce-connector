@@ -183,6 +183,7 @@ export function syncRoutes(ctx: RouteContext): Router {
       }
     }
     const config = await app.syncConfig.update({
+      ...current,
       conflictStrategy: conflictStrategy as never,
       sourceOfTruth,
       objects,
