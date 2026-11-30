@@ -11,3 +11,6 @@ data/postgres/
 coverage/
 .sf/
 hubspot-salesforce-connector/
+.sfdx/
+scratch/
+_investigate_history.cjs
